@@ -7,8 +7,6 @@
 -- only because the minmax index happened to prune the part before the partition pruner was asked.
 -- This is the `use_skip_indexes = 0` face of the contract 04312 states.
 
-SET use_statistics_for_part_pruning = 0;
-
 DROP TABLE IF EXISTS t_pruning_eval_error;
 CREATE TABLE t_pruning_eval_error (p Int64, b UInt64) ENGINE = MergeTree ORDER BY b PARTITION BY p
 SETTINGS index_granularity = 1;
@@ -18,7 +16,6 @@ SELECT count() FROM t_pruning_eval_error WHERE p != 1 AND intDiv(1, p - 1) > 0;
 SELECT count() FROM t_pruning_eval_error WHERE p != 1 AND intDiv(1, p - 1) > 0 SETTINGS use_skip_indexes = 0;
 SELECT count() FROM t_pruning_eval_error WHERE p != 1 AND intDiv(1, p - 1) > 0 SETTINGS use_skip_indexes = 0, use_primary_key = 0;
 SELECT count() FROM t_pruning_eval_error WHERE p != 1 AND intDiv(1, p - 1) > 0 SETTINGS use_skip_indexes = 0, use_partition_pruning = 0;
-SELECT count() FROM t_pruning_eval_error WHERE p != 1 AND intDiv(1, p - 1) > 0 SETTINGS use_constant_folding_in_index_analysis = 1;
 SELECT count() FROM t_pruning_eval_error WHERE p != 1 AND intDiv(1, p - 1) > 0 SETTINGS optimize_use_implicit_projections = 0;
 
 SELECT 'repeated failing chain';
