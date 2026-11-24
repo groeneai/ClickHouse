@@ -401,6 +401,12 @@ void FunctionSecretArgumentsFinder::findOrdinaryFunctionSecretArguments()
         /// HMAC('mode', 'message', 'key') -> HMAC('mode', 'message', '[HIDDEN]')
         findHMACSecretArguments();
     }
+    else if ((function->name() == "sipHash64Keyed") || (function->name() == "sipHash128Keyed")
+             || (function->name() == "sipHash128ReferenceKeyed"))
+    {
+        /// sipHash64Keyed((k0, k1), 'message') -> sipHash64Keyed('[HIDDEN]', 'message')
+        markSecretArgument(0);
+    }
     else if (function->name() == "url" || function->name() == "urlCluster")
     {
         /// url('url', ...) keeps the url at slot 0; urlCluster('cluster', 'url', ...) at slot 1.
