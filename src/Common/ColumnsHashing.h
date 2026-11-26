@@ -18,6 +18,7 @@
 
 #include <Core/Defines.h>
 #include <algorithm>
+#include <bit>
 #include <memory>
 #include <Common/HashTable/Hash.h>
 
@@ -410,17 +411,20 @@ struct HashMethodSerialized
     PaddedPODArray<char> serialized_buffer;
     PODArray<std::string_view> serialized_keys;
 
-    /// Dense cache of aggregate state pointers keyed by the linearized positions of the
+    /// Small cache of aggregate state pointers keyed by the bit-packed positions of the
     /// `LowCardinality` dictionaries. It is enabled when every key is a non-nullable
-    /// `LowCardinality` column and the product of the dictionary sizes is small, so that a repeated
-    /// key tuple skips serializing and hashing the key entirely. The hash table still stores the
-    /// serialized key values, so the output, merge and spill paths are not affected.
-    static constexpr size_t lc_cache_max_size = 1 << 16;
+    /// `LowCardinality` column and the packed positions fit into 63 bits. A new entry
+    /// overwrites the oldest one. The hash table still stores the serialized key values.
+    static constexpr size_t lc_cache_size = 128;
+    static constexpr size_t lc_cache_chunk = 8;
+    static constexpr UInt64 lc_cache_empty_key = ~UInt64(0);
     using LcCacheValue = std::conditional_t<std::is_void_v<Mapped>, char *, Mapped>;
     bool lc_cache_enabled = false;
-    std::vector<size_t> lc_strides;
+    size_t lc_cache_next = 0;
+    std::vector<UInt8> lc_shifts;
     ColumnRawPtrs lc_index_columns;
-    std::vector<LcCacheValue> lc_cache;
+    alignas(64) UInt64 lc_cache_keys[lc_cache_size];
+    LcCacheValue lc_cache_values[lc_cache_size];
     /// Scratch for the non-batch `getKeyHolder`: the serialized key bytes must
     /// outlive `emplaceKey`, because the pre-emplace key snapshot returned in
     /// `EmplaceResult` is consumed after it returns (the top-K heap persists it).
@@ -539,16 +543,16 @@ struct HashMethodSerialized
         }
     }
 
-    /// Set up the dense `LowCardinality` position cache when every key column is a non-nullable
-    /// `LowCardinality` and the product of the dictionary sizes is small enough for a dense array.
+    /// Set up the `LowCardinality` position cache when every key column is a non-nullable
+    /// `LowCardinality` and the bit widths of the dictionary positions add up to at most 63.
     void initLowCardinalityCache()
     {
         if (keys_size < 2)
             return;
 
-        std::vector<size_t> dict_sizes;
-        dict_sizes.reserve(keys_size);
-        size_t product = 1;
+        size_t total_bits = 0;
+        std::vector<UInt8> shifts;
+        shifts.reserve(keys_size);
 
         for (size_t i = 0; i < keys_size; ++i)
         {
@@ -557,28 +561,51 @@ struct HashMethodSerialized
                 return;
 
             const size_t dict_size = low_cardinality->getDictionary().size();
-            if (dict_size == 0 || product > lc_cache_max_size / dict_size)
+            if (dict_size == 0)
                 return;
 
-            product *= dict_size;
-            dict_sizes.push_back(dict_size);
+            shifts.push_back(static_cast<UInt8>(total_bits));
+            total_bits += std::bit_width(dict_size - 1);
+            if (total_bits > 63)
+                return;
             lc_index_columns.push_back(low_cardinality->getIndexesPtr().get());
         }
 
-        lc_strides.assign(keys_size, 1);
-        for (size_t i = keys_size - 1; i > 0; --i)
-            lc_strides[i - 1] = lc_strides[i] * dict_sizes[i];
-
-        lc_cache.assign(product, nullptr);
+        lc_shifts = std::move(shifts);
+        std::fill(std::begin(lc_cache_keys), std::end(lc_cache_keys), lc_cache_empty_key);
         lc_cache_enabled = true;
     }
 
-    ALWAYS_INLINE size_t getLowCardinalityPosition(size_t row) const
+    ALWAYS_INLINE UInt64 getLowCardinalityPosition(size_t row) const
     {
-        size_t position = 0;
+        UInt64 position = 0;
         for (size_t i = 0; i < lc_index_columns.size(); ++i)
-            position += lc_index_columns[i]->getUInt(row) * lc_strides[i];
+            position |= lc_index_columns[i]->getUInt(row) << lc_shifts[i];
         return position;
+    }
+
+    ALWAYS_INLINE LcCacheValue * findInLowCardinalityCache(UInt64 position)
+    {
+        for (size_t begin = 0; begin < lc_cache_size; begin += lc_cache_chunk)
+        {
+            bool found = false;
+            for (size_t i = 0; i < lc_cache_chunk; ++i)
+                found |= lc_cache_keys[begin + i] == position;
+            if (found)
+            {
+                for (size_t i = 0; i < lc_cache_chunk; ++i)
+                    if (lc_cache_keys[begin + i] == position)
+                        return &lc_cache_values[begin + i];
+            }
+        }
+        return nullptr;
+    }
+
+    ALWAYS_INLINE void insertIntoLowCardinalityCache(UInt64 position, LcCacheValue value)
+    {
+        lc_cache_keys[lc_cache_next] = position;
+        lc_cache_values[lc_cache_next] = value;
+        lc_cache_next = (lc_cache_next + 1) % lc_cache_size;
     }
 
     template <typename Data>
@@ -588,13 +615,13 @@ struct HashMethodSerialized
         {
             if (lc_cache_enabled)
             {
-                LcCacheValue & cached = lc_cache[getLowCardinalityPosition(row)];
-                if (cached != nullptr)
-                    return EmplaceResult(cached, cached, false);
+                const UInt64 position = getLowCardinalityPosition(row);
+                if (LcCacheValue * cached = findInLowCardinalityCache(position))
+                    return EmplaceResult(*cached, *cached, false);
 
                 auto result = Base::emplaceKey(data, row, pool);
                 if (!result.isInserted())
-                    cached = result.getMapped();
+                    insertIntoLowCardinalityCache(position, result.getMapped());
                 return result;
             }
         }
@@ -608,9 +635,8 @@ struct HashMethodSerialized
         {
             if (lc_cache_enabled)
             {
-                LcCacheValue & cached = lc_cache[getLowCardinalityPosition(row)];
-                if (cached != nullptr)
-                    return FindResult(&cached, true, 0);
+                if (LcCacheValue * cached = findInLowCardinalityCache(getLowCardinalityPosition(row)))
+                    return FindResult(cached, true, 0);
             }
         }
         return Base::findKey(data, row, pool);
