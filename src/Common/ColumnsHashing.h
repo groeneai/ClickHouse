@@ -416,7 +416,6 @@ struct HashMethodSerialized
     /// `LowCardinality` column and the packed positions fit into 63 bits. A new entry
     /// overwrites the oldest one. The hash table still stores the serialized key values.
     static constexpr size_t lc_cache_size = 128;
-    static constexpr size_t lc_cache_chunk = 8;
     static constexpr UInt64 lc_cache_empty_key = ~UInt64(0);
     using LcCacheValue = std::conditional_t<std::is_void_v<Mapped>, char *, Mapped>;
     bool lc_cache_enabled = false;
@@ -584,21 +583,19 @@ struct HashMethodSerialized
         return position;
     }
 
+    /// Branchless: compares all keys, so the cost does not depend on where the key is.
     ALWAYS_INLINE LcCacheValue * findInLowCardinalityCache(UInt64 position)
     {
-        for (size_t begin = 0; begin < lc_cache_size; begin += lc_cache_chunk)
-        {
-            bool found = false;
-            for (size_t i = 0; i < lc_cache_chunk; ++i)
-                found |= lc_cache_keys[begin + i] == position;
-            if (found)
-            {
-                for (size_t i = 0; i < lc_cache_chunk; ++i)
-                    if (lc_cache_keys[begin + i] == position)
-                        return &lc_cache_values[begin + i];
-            }
-        }
-        return nullptr;
+        UInt64 low = 0;
+        UInt64 high = 0;
+        for (size_t i = 0; i < 64; ++i)
+            low |= static_cast<UInt64>(lc_cache_keys[i] == position) << i;
+        for (size_t i = 0; i < 64; ++i)
+            high |= static_cast<UInt64>(lc_cache_keys[64 + i] == position) << i;
+        if ((low | high) == 0)
+            return nullptr;
+        const size_t index = low != 0 ? std::countr_zero(low) : 64 + std::countr_zero(high);
+        return &lc_cache_values[index];
     }
 
     ALWAYS_INLINE void insertIntoLowCardinalityCache(UInt64 position, LcCacheValue value)
