@@ -1,6 +1,8 @@
 #include <Storages/MergeTree/MergeTreeSplitPrewhereIntoReadSteps.h>
 
 #include <Columns/ColumnConst.h>
+#include <Interpreters/ActionsDAGTraversal.h>
+#include <Processors/QueryPlan/FilterStep.h>
 #include <Storages/MergeTree/MergeTreeReadTask.h>
 
 
@@ -47,6 +49,11 @@ DataTypesWithConstInfo getArgumentTypesWithConstInfo(const ActionsDAG::NodeRawCo
     for (const auto & child : nodes)
         types.push_back({child->result_type, child->column != nullptr, child->column.get()});
     return types;
+}
+
+bool isTopKFilter(const ActionsDAG::Node * node)
+{
+    return node->type == ActionsDAG::ActionType::FUNCTION && node->function_base && node->function_base->getName() == "__topKFilter";
 }
 
 /// Fills the info of an input column. A virtual column of an index is resolved to the name of the index whose reader fills it.
@@ -246,7 +253,7 @@ const ActionsDAG::Node & addFunction(
 
 bool prewhereConditionCannotThrow(const ActionsDAG::Node * condition)
 {
-    auto cannot_throw = [](const ActionsDAG::Node * node)
+    return allReachableNodes({condition}, [](const ActionsDAG::Node * node)
     {
         if (node->type == ActionsDAG::ActionType::ARRAY_JOIN || node->type == ActionsDAG::ActionType::PLACEHOLDER)
             return false;
@@ -257,22 +264,7 @@ bool prewhereConditionCannotThrow(const ActionsDAG::Node * condition)
 
         return node->function_base && !node->function_base->isExpensive()
             && !node->function_base->canThrow(getArgumentTypesWithConstInfo(node->children));
-    };
-
-    std::unordered_set<const ActionsDAG::Node *> visited{condition};
-    std::vector<const ActionsDAG::Node *> stack{condition};
-    while (!stack.empty())
-    {
-        const auto * node = stack.back();
-        stack.pop_back();
-        if (!cannot_throw(node))
-            return false;
-
-        for (const auto * child : node->children)
-            if (visited.insert(child).second)
-                stack.push_back(child);
-    }
-    return true;
+    });
 }
 
 /// We want to build a sequence of steps that will compute parts of the prewhere condition.
@@ -388,10 +380,14 @@ bool tryBuildPrewhereSteps(
             num_attributed_steps = condition_groups.size();
 
         const bool same_columns = !condition_groups.empty() && nodes_info[condition_groups.back().front()].readsSameColumns(node_info);
+        /// `__topKFilter` is the first condition (see `buildTopKDynamicFilterPrewhere`). In its own step the condition runs only
+        /// on the rows the threshold passes once it is selective, because the `__topKFilter` step's filter stays optional.
+        const bool follows_top_k_filter = same_columns && read_ahead_columns && isTopKFilter(condition_groups.back().front())
+            && canBeMovedToTheFrontOfAndChain(node);
 
         const bool may_throw = node_info.may_throw && !prewhereConditionCannotThrow(node);
 
-        if (same_columns && !may_throw && !is_first_unattributed)
+        if (same_columns && !may_throw && !is_first_unattributed && !follows_top_k_filter)
         {
             condition_groups.back().push_back(node);
             continue;
@@ -472,6 +468,7 @@ bool tryBuildPrewhereSteps(
     /// 7. Find all outputs that were computed in the already built DAGs, mark these nodes as outputs in the steps where they were computed
     /// 8. Add computation of the remaining outputs to the last step with the procedure similar to 4
     std::unordered_set<const ActionsDAG::Node *> all_outputs;
+    ActionsDAG::NodeRawConstPtrs outputs_computed_in_last_step;
     for (const auto * output : original_outputs)
     {
         all_outputs.insert(output);
@@ -499,14 +496,22 @@ bool tryBuildPrewhereSteps(
         {
             const auto & node_in_new_dag = addClonedDAGToDAG(steps.size() - 1, output, steps.back().actions, node_remap, node_to_step);
             steps.back().actions->getOutputs().push_back(&node_in_new_dag);
+            outputs_computed_in_last_step.push_back(output);
         }
     }
 
     /// 9. Build PrewhereExprInfo
     {
+        /// Deferring a step filter needs a reader that neither converts nor fills PREWHERE columns, and a filtering last step.
+        const bool can_skip_forced_filters = force_short_circuit_execution && read_ahead_columns && prewhere_info->need_filter;
+
         for (size_t step_index = 0; step_index < steps.size(); ++step_index)
         {
             auto & step = steps[step_index];
+            const size_t next = step_index + 1;
+            const bool next_step_can_see_rejected_rows = can_skip_forced_filters && next < steps.size()
+                && std::ranges::all_of(condition_groups[next], canBeMovedToTheFrontOfAndChain)
+                && (next + 1 < steps.size() || std::ranges::all_of(outputs_computed_in_last_step, canBeMovedToTheFrontOfAndChain));
             PrewhereExprStep new_step
             {
                 .type = PrewhereExprStep::Filter,
@@ -517,7 +522,7 @@ bool tryBuildPrewhereSteps(
                     step.original_node && !all_outputs.contains(step.original_node) && node_to_step[step.original_node] <= step_index,
                 /// A step that precedes a may_throw condition must materialize its filter, so that
                 /// the throwing condition is not evaluated on the rows this step rejects.
-                .need_filter = force_short_circuit_execution || groups_requiring_filtered_input.contains(step_index + 1),
+                .need_filter = groups_requiring_filtered_input.contains(step_index + 1) || (force_short_circuit_execution && !next_step_can_see_rejected_rows),
                 .perform_alter_conversions = true,
                 .columns_overwritten_by_chain = {},
                 .mutation_version = std::nullopt,
