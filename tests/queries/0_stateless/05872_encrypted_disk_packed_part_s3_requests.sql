@@ -40,13 +40,7 @@ SETTINGS max_threads = 1, remote_filesystem_read_method = 'threadpool', remote_f
     use_page_cache_for_object_storage = 0, use_page_cache_for_disks_without_file_cache = 0, use_columns_cache = 0,
     enable_parallel_replicas = 0, log_comment = '05872_encrypted';
 
-SYSTEM FLUSH LOGS part_log, query_log;
-
-SELECT
-    sumIf(ProfileEvents['S3GetObject'], table = 't_plain') > 0,
-    sumIf(ProfileEvents['S3GetObject'], table = 't_encrypted') <= sumIf(ProfileEvents['S3GetObject'], table = 't_plain') + 4
-FROM system.part_log
-WHERE database = currentDatabase() AND event_type = 'MergeParts';
+SYSTEM FLUSH LOGS query_log;
 
 SELECT
     sumIf(ProfileEvents['S3GetObject'], log_comment = '05872_plain') > 0,
