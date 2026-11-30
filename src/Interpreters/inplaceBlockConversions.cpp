@@ -238,8 +238,6 @@ struct ResolvedExpressionList
 ResolvedExpressionList resolveExpressionList(const Block & header, const ASTPtr & expr_list, ContextPtr context)
 {
     auto execution_context = Context::createCopy(context);
-    /// Column defaults are stored SQL: read table names in them as written.
-    execution_context->setAllowCompoundTableIdentifierQualification(false);
     auto expression = buildQueryTree(expr_list, execution_context);
 
     ColumnsDescription fake_column_descriptions{};
@@ -590,12 +588,6 @@ static bool isSubcolumnOfAvailableColumn(
     /// pre-rename name, while evaluateMissingDefaults looks the parent up by its metadata name.
     auto parent_name = column_in_storage->getNameInStorage();
     return requested_columns.contains(parent_name) || additional_available_columns.contains(parent_name);
-}
-
-bool mayLeaveColumnToMissingDefaults(const StorageSnapshotPtr & storage_snapshot, const NameAndTypePair & column)
-{
-    /// A superset of the two cases in which `fillMissingColumns` leaves a column unfilled.
-    return hasDefault(storage_snapshot, column) || (storage_snapshot && column.isSubcolumn());
 }
 
 static String removeTupleElementsFromSubcolumn(String subcolumn_name, const Names & tuple_elements)
