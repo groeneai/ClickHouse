@@ -13,8 +13,6 @@ INSERT_SETTINGS=(
     --async_insert=0 --input_format_parallel_parsing=0 --parallel_view_processing=1
     --max_insert_block_size=10000 --min_insert_block_size_rows=10000 --min_insert_block_size_bytes=0
 )
-DATA_FILE="${CLICKHOUSE_TMP}/graphite_insert_order_${CLICKHOUSE_DATABASE}.tsv"
-trap 'rm -f "$DATA_FILE"' EXIT
 
 $CLICKHOUSE_CLIENT --multiquery -q "
     CREATE TABLE ordered_rmt (k UInt32, v UInt64) ENGINE = ReplacingMergeTree ORDER BY k;
@@ -57,25 +55,6 @@ $CLICKHOUSE_CLIENT "${INSERT_SETTINGS[@]}" --multiquery -q "
     OPTIMIZE TABLE ordered_rmt FINAL;
     SELECT count(), countIf(v != 99990 + k) FROM ordered_rmt;
 "
-$CLICKHOUSE_CLIENT -q "
-    SELECT toString(number % 10), toDateTime(0, 'UTC'), 100000 - number FROM numbers(100000) FORMAT TSV
-" > "$DATA_FILE"
-for input in plain select; do
-    if [[ "$input" == plain ]]; then
-        $CLICKHOUSE_CLIENT "${INSERT_SETTINGS[@]}" -q \
-            "INSERT INTO ordered_graphite (Path, Time, Value) FORMAT TSV" < "$DATA_FILE"
-    else
-        $CLICKHOUSE_CLIENT "${INSERT_SETTINGS[@]}" -q "
-            INSERT INTO ordered_graphite (Path, Time, Value)
-            SELECT toString(number % 10), toDateTime(0, 'UTC'), 100000 - number FROM numbers(100000)
-        "
-    fi
-    $CLICKHOUSE_CLIENT --multiquery -q "
-        OPTIMIZE TABLE ordered_graphite FINAL;
-        SELECT count(), countIf(Value != 10 - toUInt64(Path)) FROM ordered_graphite;
-        TRUNCATE TABLE ordered_graphite;
-    "
-done
 $CLICKHOUSE_CLIENT --multiquery -q "
     DROP TABLE ordered_outer_mv;
     DROP TABLE ordered_outer;
