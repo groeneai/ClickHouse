@@ -38,7 +38,7 @@ struct DecimalScaleBounds
         return table[std::min(scale, saturated_scale)];
     }
 
-    [[nodiscard]] bool fits(T value) const { return value >= min_multiplicand && value <= max_multiplicand; }
+    bool fits(T value) const { return value >= min_multiplicand && value <= max_multiplicand; }
 
     /// Same contract as `common::mulOverflow(value, multiplier, res)`.
     bool mulOverflow(T value, T & res) const
