@@ -42,8 +42,6 @@ struct ServerSideEncryptionKMSConfig
 #include <aws/core/client/AWSErrorMarshaller.h>
 #include <aws/core/client/RetryStrategy.h>
 
-#include <Common/Silk/FiberMutex.h>
-
 namespace DB::S3
 {
 
@@ -62,7 +60,7 @@ struct ClientCache
 
     void clearCache();
 
-    mutable Silk::FiberMutex region_cache_mutex;
+    mutable std::mutex region_cache_mutex;
     NameToNameMap region_for_bucket_cache TSA_GUARDED_BY(region_cache_mutex);
 
     mutable std::mutex uri_cache_mutex;
@@ -169,13 +167,13 @@ public:
         explicit RetryStrategy(const PocoHTTPClientConfiguration::RetryStrategy & config_);
 
         /// NOLINTNEXTLINE(google-runtime-int)
-        [[nodiscard]] bool ShouldRetry(const Aws::Client::AWSError<Aws::Client::CoreErrors>& error, long attemptedRetries) const override;
+        bool ShouldRetry(const Aws::Client::AWSError<Aws::Client::CoreErrors>& error, long attemptedRetries) const override;
 
         /// NOLINTNEXTLINE(google-runtime-int)
-        [[nodiscard]] long CalculateDelayBeforeNextRetry(const Aws::Client::AWSError<Aws::Client::CoreErrors>& error, long attemptedRetries) const override;
+        long CalculateDelayBeforeNextRetry(const Aws::Client::AWSError<Aws::Client::CoreErrors>& error, long attemptedRetries) const override;
 
         /// NOLINTNEXTLINE(google-runtime-int)
-        [[nodiscard]] long GetMaxAttempts() const override;
+        long GetMaxAttempts() const override;
 
         void RequestBookkeeping(const Aws::Client::HttpResponseOutcome & httpResponseOutcome) override;
         void RequestBookkeeping(
@@ -237,7 +235,7 @@ public:
 
     bool isClientForDisk() const
     {
-        return client_configuration.group == HTTPConnectionGroupType::DISK;
+        return client_configuration.for_disk_s3;
     }
 
     ProviderType getProviderType() const { return provider_type; }
@@ -320,6 +318,10 @@ private:
 
     std::optional<S3::URI> getURIForBucket(const std::string & bucket) const;
 
+    /// The URI learned for the bucket of `request`, or else the regional endpoint for its region.
+    template <typename RequestType>
+    std::optional<S3::URI> getURIForRequest(const RequestType & request) const;
+
     bool checkIfWrongRegionDefined(const std::string & bucket, const Aws::S3::S3Error & error, std::string & region) const;
     void insertRegionOverride(const std::string & bucket, const std::string & region) const;
 
@@ -390,7 +392,7 @@ public:
         bool s3_slow_all_threads_after_network_error,
         bool s3_slow_all_threads_after_retryable_error,
         bool enable_s3_requests_logging,
-        HTTPConnectionGroupType group,
+        bool for_disk_s3,
         std::optional<std::string> opt_disk_name,
         const HTTPRequestThrottler & request_throttler,
         const String & protocol = "https");
@@ -404,7 +406,7 @@ public:
         bool s3_slow_all_threads_after_network_error,
         bool s3_slow_all_threads_after_retryable_error,
         bool enable_s3_requests_logging,
-        HTTPConnectionGroupType group,
+        bool for_disk_s3,
         std::optional<std::string> opt_disk_name,
         const HTTPRequestThrottler & request_throttler,
         const String & protocol = "https") = delete;

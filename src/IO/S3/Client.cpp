@@ -17,6 +17,7 @@
 #include <Common/Hex.h>
 #include <Common/MapWithMemoryTracking.h>
 #include <Common/SipHash.h>
+#include <Common/StringUtils.h>
 
 #include <aws/core/Aws.h>
 #include <aws/core/client/CoreErrors.h>
@@ -56,7 +57,6 @@
 #include <Core/Settings.h>
 
 #include <base/sleep.h>
-
 #include <Common/thread_local_rng.h>
 #include <random>
 
@@ -259,17 +259,7 @@ std::unique_ptr<Client> Client::clone() const
 
 std::unique_ptr<Client> Client::cloneWithConfigurationOverride(const PocoHTTPClientConfiguration & client_configuration_override) const
 {
-    /// `retryStrategy` is the object the SDK retries with, and `ClientFactory::create` builds it from
-    /// `retry_strategy`, so overriding only the latter would keep the retries of the client being cloned.
-    auto config = client_configuration_override;
-    config.validateRetryStrategy();
-    auto retry_strategy = config.retry_strategy;
-    /// As in `ClientFactory::create`: per-thread retries give way to the global coordination.
-    if (config.s3_slow_all_threads_after_retryable_error)
-        retry_strategy.max_retries = 1;
-    config.retryStrategy = std::make_shared<Client::RetryStrategy>(retry_strategy);
-
-    return std::unique_ptr<Client>(new Client(*this, config));
+    return std::unique_ptr<Client>(new Client(*this, client_configuration_override));
 }
 
 namespace
@@ -284,6 +274,29 @@ ProviderType deduceProviderType(const std::string & url)
         return ProviderType::GCS;
 
     return ProviderType::UNKNOWN;
+}
+
+std::optional<S3::URI> getRegionalURIForGlobalEndpoint(
+    std::string_view initial_endpoint, std::string_view bucket, std::string_view region, bool use_virtual_addressing)
+{
+    if (region.empty() || !std::ranges::all_of(region, [](char c) { return isLowerAlphaASCII(c) || isNumericASCII(c) || c == '-'; }))
+        return std::nullopt;
+
+    Poco::URI endpoint{std::string(initial_endpoint)};
+    if (endpoint.getHost() != "s3.amazonaws.com")
+        return std::nullopt;
+    endpoint.setHost(fmt::format("s3.{}.amazonaws.com", region));
+
+    S3::URI result;
+    result.endpoint = endpoint.getScheme() + "://" + endpoint.getAuthority();
+    result.bucket = bucket;
+    result.is_virtual_hosted_style = use_virtual_addressing;
+    result.uri = endpoint;
+    if (use_virtual_addressing)
+        result.uri.setHost(fmt::format("{}.{}", bucket, endpoint.getHost()));
+    else
+        result.uri.setPath(fmt::format("/{}", bucket));
+    return result;
 }
 
 }
@@ -455,6 +468,45 @@ Model::HeadObjectOutcome Client::HeadObject(HeadObjectRequest & request) const
     return outcome;
 }
 
+template <typename RequestType>
+std::optional<S3::URI> Client::getURIForRequest(const RequestType & request) const
+{
+    const auto & bucket = request.GetBucket();
+    if (auto uri = getURIForBucket(bucket); uri.has_value())
+        return uri;
+
+    auto regional_uri = getRegionalURIForGlobalEndpoint(
+        initial_endpoint, bucket, request.getRegionOverride(), client_settings.use_virtual_addressing);
+    if (!regional_uri)
+        return std::nullopt;
+
+    /// Checks the URL the request is resolved to: the SDK sends a bucket that is not a valid host label path style.
+    const auto & remote_host_filter = client_configuration.remote_host_filter;
+    const Poco::URI regional_endpoint(regional_uri->endpoint);
+    if (!remote_host_filter.isBucketAllowed(regional_endpoint.getHost(), regional_endpoint.getPort(), String(bucket)))
+    {
+        auto resolved_request = request; // NOLINT(performance-unnecessary-copy-initialization): modified by the const overrideURI
+        resolved_request.overrideURI(*regional_uri);
+        auto & endpoint_provider = const_cast<Client &>(*this).accessEndpointProvider();
+        auto resolved = endpoint_provider->ResolveEndpoint(resolved_request.GetEndpointContextParams());
+        if (!resolved.IsSuccess())
+        {
+            LOG_DEBUG(log, "Sending requests for bucket {} to the global endpoint: cannot resolve the regional endpoint: {}",
+                bucket, resolved.GetError().GetMessage());
+            return std::nullopt;
+        }
+        const Poco::URI resolved_url(resolved.GetResult().GetURL().c_str());
+        if (!remote_host_filter.checkURL(resolved_url, /*throw_on_error*/ false))
+        {
+            LOG_DEBUG(log, "Sending requests for bucket {} to the global endpoint: host {} is not allowed by remote_url_allow_hosts",
+                bucket, resolved_url.getHost());
+            return std::nullopt;
+        }
+    }
+
+    return regional_uri;
+}
+
 Model::HeadObjectOutcome Client::headObjectInternal(HeadObjectRequest & request) const
 {
     const auto & bucket = request.GetBucket();
@@ -473,7 +525,7 @@ Model::HeadObjectOutcome Client::headObjectInternal(HeadObjectRequest & request)
         request.overrideRegion(std::move(region));
     }
 
-    if (auto uri = getURIForBucket(bucket); uri.has_value())
+    if (auto uri = getURIForRequest(request); uri.has_value())
         request.overrideURI(std::move(*uri));
 
     auto result = HeadObject(static_cast<const Model::HeadObjectRequest&>(request));
@@ -502,7 +554,7 @@ Model::HeadObjectOutcome Client::headObjectInternal(HeadObjectRequest & request)
         }
     }
 
-    auto bucket_uri = getURIForBucket(bucket);
+    auto bucket_uri = getURIForRequest(request);
     if (!bucket_uri)
     {
         if (auto maybe_error = updateURIForBucketForHead(bucket); maybe_error.has_value())
@@ -515,7 +567,7 @@ Model::HeadObjectOutcome Client::headObjectInternal(HeadObjectRequest & request)
             request.overrideRegion(std::move(region));
         }
 
-        bucket_uri = getURIForBucket(bucket);
+        bucket_uri = getURIForRequest(request);
         if (!bucket_uri)
         {
             LOG_ERROR(log, "Missing resolved URI for bucket {}, maybe the cache was cleaned", bucket);
@@ -769,17 +821,6 @@ template <typename RequestType, typename RequestFn>
 std::invoke_result_t<RequestFn, RequestType &>
 Client::doRequest(RequestType & request, RequestFn request_fn) const
 {
-    /// With an empty key the SDK addresses the bucket itself, e.g. `DeleteObject` becomes `DeleteBucket`.
-    if constexpr (requires { request.GetKey(); })
-    {
-        if (request.GetKey().empty())
-            return std::invoke_result_t<RequestFn, RequestType &>(Aws::Client::AWSError<Aws::S3::S3Errors>(
-                Aws::S3::S3Errors::MISSING_PARAMETER,
-                "MISSING_PARAMETER",
-                fmt::format("The object key is empty, so the request would address bucket {} itself", request.GetBucket()),
-                /*isRetryable*/ false));
-    }
-
     addAdditionalAMZHeadersToCanonicalHeadersList(request, client_configuration.extra_headers);
     const auto & bucket = request.GetBucket();
     request.setApiMode(api_mode);
@@ -795,7 +836,7 @@ Client::doRequest(RequestType & request, RequestFn request_fn) const
         request.overrideRegion(std::move(region));
     }
 
-    if (auto uri = getURIForBucket(bucket); uri.has_value())
+    if (auto uri = getURIForRequest(request); uri.has_value())
         request.overrideURI(std::move(*uri));
 
 
@@ -866,6 +907,8 @@ Client::doRequest(RequestType & request, RequestFn request_fn) const
         if (checkIfWrongRegionDefined(bucket, error, new_region))
         {
             request.overrideRegion(new_region);
+            if (auto uri = getURIForRequest(request); uri.has_value())
+                request.overrideURI(std::move(*uri));
             continue;
         }
 
@@ -891,7 +934,7 @@ Client::doRequest(RequestType & request, RequestFn request_fn) const
         if (!new_uri)
             return result;
 
-        if (initial_endpoint.size() > 11 && initial_endpoint.substr(11) == "amazonaws.com") // Check if user didn't mention any region
+        if (initial_endpoint.substr(11) == "amazonaws.com") // Check if user didn't mention any region
             new_uri->addRegionToURI(request.getRegionOverride());
 
         const auto & current_uri_override = request.getURIOverride();
@@ -1085,7 +1128,7 @@ void Client::slowDownAfterRetryableError() const
 
 void Client::logConfiguration() const
 {
-    if (client_configuration.group == HTTPConnectionGroupType::DISK)
+    if (client_configuration.for_disk_s3)
     {
         LOG_TRACE(
             log,
@@ -1460,10 +1503,6 @@ std::unique_ptr<S3::Client> ClientFactory::create( // NOLINT
 
     auto credentials_provider = getCredentialsProvider(client_configuration, credentials, credentials_configuration);
 
-    /// Only after the credentials providers have taken their copies of the configuration: their
-    /// requests are helper traffic and must not be reported as the connection of a logged request.
-    client_configuration.publish_connection_info = true;
-
     /// Disable per-thread retry loops if global retry coordination is in use.
     if (client_configuration.s3_slow_all_threads_after_retryable_error)
     {
@@ -1497,7 +1536,7 @@ PocoHTTPClientConfiguration ClientFactory::createClientConfiguration( // NOLINT
     bool s3_slow_all_threads_after_network_error,
     bool s3_slow_all_threads_after_retryable_error,
     bool enable_s3_requests_logging,
-    HTTPConnectionGroupType group,
+    bool for_disk_s3,
     std::optional<std::string> opt_disk_name,
     const HTTPRequestThrottler & request_throttler,
     const String & protocol)
@@ -1518,7 +1557,7 @@ PocoHTTPClientConfiguration ClientFactory::createClientConfiguration( // NOLINT
         s3_slow_all_threads_after_network_error,
         s3_slow_all_threads_after_retryable_error,
         enable_s3_requests_logging,
-        group,
+        for_disk_s3,
         opt_disk_name,
         context->getGlobalContext()->getSettingsRef()[Setting::s3_use_adaptive_timeouts],
         request_throttler,
