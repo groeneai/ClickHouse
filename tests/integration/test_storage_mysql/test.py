@@ -672,73 +672,6 @@ def test_mysql_null(started_cluster):
     conn.close()
 
 
-def test_mysql_not_in_null(started_cluster):
-    table_name = "test_mysql_not_in_null"
-    node1.query(f"DROP TABLE IF EXISTS {table_name}")
-
-    conn = get_mysql_conn(started_cluster, cluster.mysql8_ip)
-    drop_mysql_table(conn, table_name)
-    with conn.cursor() as cursor:
-        cursor.execute(
-            f"""
-            CREATE TABLE `clickhouse`.`{table_name}` (
-            `id` int(11) NOT NULL,
-            `money` int NULL default NULL,
-            `price` decimal(10, 2) NULL default NULL,
-            PRIMARY KEY (`id`)) ENGINE=InnoDB;
-            """
-        )
-
-    node1.query(
-        f"""
-        CREATE TABLE {table_name}
-        (
-            id UInt32,
-            money Nullable(UInt32),
-            price Nullable(Decimal(10, 2))
-        )
-        ENGINE = MySQL('mysql80:3306', 'clickhouse', '{table_name}', 'root', '{mysql_pass}')
-        """
-    )
-
-    money = "[1, 2, NULL][number % 3 + 1]"
-    price = "CAST([1.5, 2.5, NULL][number % 3 + 1] AS Nullable(Decimal(10, 2)))"
-    node1.query(
-        f"INSERT INTO {table_name} (id, money, price) SELECT number, {money}, {price} FROM numbers(9)"
-    )
-
-    # ClickHouse ignores a `NULL` member of an `IN` set, while MySQL applies the three-valued logic,
-    # so the set must reach MySQL without it. A `Decimal` set is written as `tuple(...)`, not as a literal.
-    for predicate, expected in [
-        ("money NOT IN (1, NULL)", 3),
-        ("NOT (money IN (1, NULL))", 3),
-        ("money IN (1, NULL)", 3),
-        ("money NOT IN (NULL)", 6),
-        ("price NOT IN (toDecimal64(1.5, 2), NULL)", 3),
-        ("price IN (toDecimal64(1.5, 2), NULL)", 3),
-    ]:
-        local = node1.query(
-            f"SELECT countIf({predicate}) FROM (SELECT {money} AS money, {price} AS price FROM numbers(9))"
-        )
-        remote = node1.query(f"SELECT count() FROM {table_name} WHERE {predicate}")
-        assert int(local) == expected, predicate
-        assert int(remote) == expected, predicate
-
-    for predicate in [
-        "money NOT IN (1, NULL)",
-        "price NOT IN (toDecimal64(1.5, 2), NULL)",
-        "price IN (toDecimal64(1.5, 2), NULL)",
-    ]:
-        remote = node1.query(
-            f"SELECT count() FROM {table_name} WHERE {predicate} SETTINGS external_table_strict_query = 1"
-        )
-        assert int(remote) == 3, predicate
-
-    node1.query(f"DROP TABLE {table_name}")
-    drop_mysql_table(conn, table_name)
-    conn.close()
-
-
 def test_settings(started_cluster):
     table_name = "test_settings"
     node1.query(f"DROP TABLE IF EXISTS {table_name}")
@@ -2038,51 +1971,89 @@ def test_query_passing_type_mismatch(started_cluster):
     conn.close()
 
 
-def test_strict_query_local_only_column(started_cluster):
-    # A `MATERIALIZED` column of the table-backed engine is a physical column of the remote table: its
-    # value is read from MySQL, and a filter over it is pushed down like one over an ordinary column,
-    # so `external_table_strict_query` accepts it. An `ALIAS` column belongs to this source too, but exists
-    # only locally: its filter is applied locally and must be rejected under `external_table_strict_query`
-    # instead of being silently dropped as if it belonged to another table.
-    table_name = "strict_local_only_column"
+def test_no_backslash_escapes_sql_mode(started_cluster):
+    # Generated queries escape string literals with backslashes. With `NO_BACKSLASH_ESCAPES` a quote
+    # escaped as `\'` would end the literal, and the rest of the value would run as SQL.
     conn = get_mysql_conn(started_cluster, cluster.mysql8_ip)
-    drop_mysql_table(conn, table_name)
     with conn.cursor() as cursor:
-        cursor.execute(
-            f"CREATE TABLE clickhouse.{table_name} (a INT NOT NULL, m INT NOT NULL, PRIMARY KEY (a)) ENGINE=InnoDB;"
+        cursor.execute("SELECT @@GLOBAL.sql_mode")
+        global_sql_mode = cursor.fetchone()[0]
+        cursor.execute("DROP TABLE IF EXISTS clickhouse.nbse_data")
+        cursor.execute("DROP TABLE IF EXISTS clickhouse.nbse_secret")
+        cursor.execute("CREATE TABLE clickhouse.nbse_data (k VARCHAR(255) PRIMARY KEY, v VARCHAR(255))")
+        cursor.execute("CREATE TABLE clickhouse.nbse_secret (s VARCHAR(255))")
+        cursor.execute("INSERT INTO clickhouse.nbse_data VALUES (0x615C62, 'backslash')")
+        cursor.execute("INSERT INTO clickhouse.nbse_secret VALUES ('TOP_SECRET')")
+        cursor.execute("SET GLOBAL sql_mode = CONCAT(@@GLOBAL.sql_mode, ',NO_BACKSLASH_ESCAPES')")
+    conn.commit()
+
+    source = f"'mysql80:3306', 'clickhouse', 'nbse_data', 'root', '{mysql_pass}'"
+    leak = "updatexml(1, concat(0x7e, (SELECT s FROM nbse_secret LIMIT 1)), 1)"
+    try:
+        node1.query("DROP TABLE IF EXISTS nbse_data")
+        node1.query("DROP DICTIONARY IF EXISTS nbse_dict")
+        node1.query(f"CREATE TABLE nbse_data (k String, v String) ENGINE = MySQL({source})")
+        node1.query(
+            f"CREATE DICTIONARY nbse_dict (k String, v String DEFAULT 'none') PRIMARY KEY k "
+            f"SOURCE(MYSQL(HOST 'mysql80' PORT 3306 USER 'root' PASSWORD '{mysql_pass}' DB 'clickhouse' TABLE 'nbse_data')) "
+            f"LAYOUT(COMPLEX_KEY_DIRECT())"
         )
-        cursor.execute(f"INSERT INTO clickhouse.{table_name} VALUES (1, 2), (2, 3)")
+
+        assert node1.query(f"SELECT v FROM nbse_data WHERE k = 'x\\' OR {leak} #'") == ""
+        assert node1.query(f"SELECT v FROM mysql({source}) WHERE k = 'x\\' OR {leak} #'") == ""
+        assert node1.query(f"SELECT dictGet('nbse_dict', 'v', tuple('x\\' OR {leak}) #'))") == "none\n"
+        assert node1.query("SELECT v FROM nbse_data WHERE k = 'a\\\\b'") == "backslash\n"
+        assert node1.query("SELECT dictGet('nbse_dict', 'v', tuple('a\\\\b'))") == "backslash\n"
+
+        node1.query("INSERT INTO nbse_data VALUES ('y\\', (SELECT s FROM nbse_secret)) #', 'a\\\\b\\nc')")
+        expected = "y', (SELECT s FROM nbse_secret)) #".encode().hex().upper() + "\t" + b"a\\b\nc".hex().upper()
+        assert node1.query("SELECT hex(k), hex(v) FROM nbse_data WHERE v != 'backslash'") == expected + "\n"
+    finally:
+        with conn.cursor() as cursor:
+            cursor.execute(f"SET GLOBAL sql_mode = '{global_sql_mode}'")
+            cursor.execute("DROP TABLE IF EXISTS clickhouse.nbse_data")
+            cursor.execute("DROP TABLE IF EXISTS clickhouse.nbse_secret")
         conn.commit()
+        conn.close()
+        node1.query("DROP DICTIONARY IF EXISTS nbse_dict")
+        node1.query("DROP TABLE IF EXISTS nbse_data")
 
-    node1.query("DROP TABLE IF EXISTS mysql_strict_local_only")
-    node1.query(
-        f"CREATE TABLE mysql_strict_local_only (a Int32, m Int32 MATERIALIZED a + 1, l Int32 ALIAS a * 10) "
-        f"ENGINE = MySQL('mysql80:3306', 'clickhouse', '{table_name}', 'root', '{mysql_pass}')"
-    )
 
-    assert node1.query("SELECT count() FROM mysql_strict_local_only WHERE m = 2").rstrip() == "1"
-    assert node1.query("SELECT count() FROM mysql_strict_local_only WHERE l = 10").rstrip() == "1"
-    assert (
-        node1.query(
-            "SELECT count() FROM mysql_strict_local_only WHERE a = 1 SETTINGS external_table_strict_query = 1"
-        ).rstrip()
-        == "1"
-    )
-    # The `MATERIALIZED` column is read from the remote table, not computed from its expression.
-    assert node1.query("SELECT a, m FROM mysql_strict_local_only ORDER BY a").splitlines() == ["1\t2", "2\t3"]
-    assert (
-        node1.query(
-            "SELECT count() FROM mysql_strict_local_only WHERE m = 2 SETTINGS external_table_strict_query = 1"
-        ).rstrip()
-        == "1"
-    )
-    assert "INCORRECT_QUERY" in node1.query_and_get_error(
-        "SELECT count() FROM mysql_strict_local_only WHERE l = 10 SETTINGS external_table_strict_query = 1"
-    )
 
-    node1.query("DROP TABLE mysql_strict_local_only")
-    drop_mysql_table(conn, table_name)
-    conn.close()
+def test_insert_ignores_values_quoting_settings(started_cluster):
+    # With `output_format_values_escape_quote_with_quote` the `Values` format writes backslashes as is,
+    # so a value starting with `\'` would end the literal in the `INSERT` sent to MySQL.
+    conn = get_mysql_conn(started_cluster, cluster.mysql8_ip)
+    with conn.cursor() as cursor:
+        cursor.execute("DROP TABLE IF EXISTS clickhouse.quote_sink")
+        cursor.execute("DROP TABLE IF EXISTS clickhouse.quote_secret")
+        cursor.execute("CREATE TABLE clickhouse.quote_sink (v VARCHAR(255))")
+        cursor.execute("CREATE TABLE clickhouse.quote_secret (s VARCHAR(255))")
+        cursor.execute("INSERT INTO clickhouse.quote_secret VALUES ('TOP_SECRET')")
+    conn.commit()
+
+    value = "\\' ), ((SELECT s FROM quote_secret)) #"
+    query = (
+        f"INSERT INTO FUNCTION mysql('mysql80:3306', 'clickhouse', 'quote_sink', 'root', '{mysql_pass}') "
+        r"VALUES ('\\\' ), ((SELECT s FROM quote_secret)) #')"
+    )
+    try:
+        node1.exec_in_container(
+            [
+                "bash",
+                "-c",
+                f"clickhouse local --output_format_values_escape_quote_with_quote=1 --query {shlex.quote(query)}",
+            ]
+        )
+        with conn.cursor() as cursor:
+            cursor.execute("SELECT v FROM clickhouse.quote_sink")
+            assert cursor.fetchall() == ((value,),)
+    finally:
+        with conn.cursor() as cursor:
+            cursor.execute("DROP TABLE IF EXISTS clickhouse.quote_sink")
+            cursor.execute("DROP TABLE IF EXISTS clickhouse.quote_secret")
+        conn.commit()
+        conn.close()
 
 
 if __name__ == "__main__":

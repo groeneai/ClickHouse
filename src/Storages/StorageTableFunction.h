@@ -49,8 +49,11 @@ public:
 
         auto nested_storage = get_nested();
         nested_storage->startup();
-        nested_storage->renameInMemory(getStorageID());
-        nested = nested_storage;
+        {
+            std::lock_guard resolved_lock{resolved_nested_mutex};
+            nested_storage->renameInMemory(getStorageID());
+            nested = nested_storage;
+        }
         get_nested = {};
         return nested;
     }
@@ -96,6 +99,12 @@ public:
         return storage ? storage->getColumnSizes(columns, calculate_subcolumn_sizes) : ColumnSizeByName{};
     }
 
+    std::optional<ColumnSizeByName> tryGetColumnSizes(const ContextPtr & query_context) const override
+    {
+        auto storage = nestedIfResolved();
+        return storage ? storage->tryGetColumnSizes(query_context) : ColumnSizeByName{};
+    }
+
     std::optional<UInt64> totalRows(ContextPtr query_context) const override
     {
         auto storage = nestedIfResolved();
@@ -133,45 +142,6 @@ public:
         std::lock_guard lock{nested_mutex};
         if (nested)
             nested->flushAndPrepareForShutdown();
-    }
-
-    void updateExternalDynamicMetadataIfExists(ContextPtr context) override
-    {
-        auto storage = getNested();
-        storage->updateExternalDynamicMetadataIfExists(context);
-
-        /// Keep the cached schema contract of the proxy, but propagate generated-column classification that the
-        /// nested storage could only discover later. Copying the complete nested structure would make external
-        /// schema drift silently change the columns persisted by `CREATE TABLE ... AS table_function(...)`.
-        auto proxy_metadata = getInMemoryMetadataPtr(context, false);
-        const auto nested_metadata = storage->getInMemoryMetadataPtr(context, false);
-        auto proxy_columns = proxy_metadata->getColumns();
-        bool changed = false;
-
-        for (const auto & nested_column : nested_metadata->getColumns())
-        {
-            if (nested_column.default_desc.kind != ColumnDefaultKind::Materialized)
-                continue;
-
-            const auto * proxy_column = proxy_columns.tryGet(nested_column.name);
-            if (!proxy_column || !proxy_column->type->equals(*nested_column.type)
-                || proxy_column->default_desc.kind != ColumnDefaultKind::Default)
-                continue;
-
-            auto copy_default = [&](ColumnDescription & column)
-            {
-                column.default_desc = nested_column.default_desc;
-                changed = true;
-            };
-            proxy_columns.modify(nested_column.name, copy_default);
-        }
-
-        if (changed)
-        {
-            StorageInMemoryMetadata updated_metadata = *proxy_metadata;
-            updated_metadata.setColumns(std::move(proxy_columns));
-            setInMemoryMetadata(updated_metadata);
-        }
     }
 
     void drop() override
@@ -273,13 +243,14 @@ public:
         return storage->write(query, metadata_snapshot, context, async_insert);
     }
 
+    /// `RENAME` calls this with the database mutex held, so it must not take `nested_mutex`,
+    /// which `getNestedImpl` holds while the table function looks up tables.
     void renameInMemory(const StorageID & new_table_id) override
     {
-        std::lock_guard lock{nested_mutex};
+        std::lock_guard lock{resolved_nested_mutex};
+        IStorage::renameInMemory(new_table_id); // NOLINT(bugprone-parent-virtual-call)
         if (nested)
-            StorageProxy::renameInMemory(new_table_id);
-        else
-            IStorage::renameInMemory(new_table_id); /// NOLINT
+            nested->renameInMemory(new_table_id);
     }
 
     bool isView() const override { return false; }
@@ -300,6 +271,8 @@ private:
     }
 
     mutable std::recursive_mutex nested_mutex;
+    /// `nested` is written holding both mutexes and read holding either.
+    mutable std::mutex resolved_nested_mutex;
     mutable GetNestedStorageFunc get_nested;
     mutable StoragePtr nested;
     const bool add_conversion;

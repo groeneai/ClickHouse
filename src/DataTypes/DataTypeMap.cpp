@@ -14,6 +14,7 @@
 #include <DataTypes/DataTypeFactory.h>
 #include <DataTypes/Serializations/SerializationMap.h>
 #include <DataTypes/Serializations/SerializationMapKeyValue.h>
+#include <DataTypes/Serializations/SerializationNamed.h>
 #include <DataTypes/Serializations/SerializationTuple.h>
 #include <DataTypes/Serializations/SerializationInfoSettings.h>
 #include <Parsers/IAST.h>
@@ -172,9 +173,12 @@ void DataTypeMap::updateHashImpl(SipHash & hash) const
     value_type->updateHash(hash);
 }
 
-DataTypePtr DataTypeMap::doCloneWithChildren(const DataTypes & new_children) const
+void DataTypeMap::forEachChild(const DB::IDataType::ChildCallback & callback) const
 {
-    return std::make_shared<DataTypeMap>(new_children[0], new_children[1]);
+    callback(*key_type);
+    callback(*value_type);
+    key_type->forEachChild(callback);
+    value_type->forEachChild(callback);
 }
 
 /// Resolves a dynamic subcolumn like `map['key']` by parsing the key from the subcolumn name,
@@ -208,7 +212,7 @@ std::unique_ptr<IDataType::SubcolumnInfo> DataTypeMap::getDynamicSubcolumnInfo(s
     }
 
     /// Create a serialization that reads only the bucket containing the requested key.
-    const auto & map_serialization = assert_cast<const SerializationMap &>(*removeNamedSerialization(data.serialization));
+    const auto & map_serialization = removeNamedSerializationAndCast<SerializationMap>(data.serialization);
     auto key_value_serialization = SerializationMapKeyValue::create(
         map_serialization.getValueSerialization(),
         map_serialization.getNestedSerialization(),
@@ -252,7 +256,7 @@ void registerDataTypeMap(DataTypeFactory & factory)
 {
     factory.registerDataType("Map", create, DataTypeFactory::Case::Sensitive, Documentation{
             .description = R"DOCS_MD(
-Data type `Map(K, V)` stores key-value pairs. It can also be written as `MAP(K, V)`.
+Data type `Map(K, V)` stores key-value pairs.
 
 Unlike other databases, maps are not unique in ClickHouse, i.e. a map can contain two elements with the same key.
 (The reason for that is that maps are internally implemented as `Array(Tuple(K, V))`.)
@@ -388,6 +392,8 @@ When a data part is written with `with_buckets` serialization:
 
 When a query reads a specific key (`m['key']`), the optimizer rewrites the expression to a key subcolumn (`m.key_<serialized_key>`).
 The serialization layer computes which bucket the requested key belongs to and reads only that single bucket from disk.
+This rewrite happens only for tables that use `with_buckets` serialization: with `basic` serialization reading a key subcolumn
+reads the whole `Map` anyway.
 
 When the full map is read (e.g., `SELECT m`), all buckets are read and reassembled into the original map. This is slower than `basic` serialization due to the overhead of reading and merging multiple substreams.
 
