@@ -185,14 +185,13 @@ String getIndexExtensionFromFilesystem(const IDataPartStorage & data_part_storag
 void IMergeTreeDataPart::MinMaxIndex::load(const IMergeTreeDataPart & part)
 {
     const auto metadata_snapshot = part.getMetadataSnapshot();
-    const auto & partition_key = metadata_snapshot->getPartitionKey();
     const auto data_settings = part.storage.getSettings();
 
     const auto & part_info = part.isProjectionPart() ? part.getParentPart()->info : part.info;
     const bool fill_virtuals = !part_info.isPatch() && part_info.getBlocksCount() == 1 && part_info.level == 0 && part_info.mutation == 0;
 
     FormatSettings format_settings;
-    for (const auto & [column_name, column_type] : MergeTreeData::getMinMaxColumns(partition_key, data_settings))
+    for (const auto & [column_name, column_type] : MergeTreeData::getMinMaxColumns(*metadata_snapshot, data_settings))
     {
         const bool synth_block_number = (fill_virtuals || part.isSystemColumnInvalidated(BlockNumberColumn::name)) && metadata_snapshot->isVirtualColumn(BlockNumberColumn::name) && column_name == BlockNumberColumn::name;
         const bool synth_block_offset = (fill_virtuals || part.isSystemColumnInvalidated(BlockOffsetColumn::name)) && metadata_snapshot->isVirtualColumn(BlockOffsetColumn::name) && column_name == BlockOffsetColumn::name;
@@ -247,7 +246,7 @@ void IMergeTreeDataPart::MinMaxIndex::load(const IMergeTreeDataPart & part)
 IMergeTreeDataPart::MinMaxIndex::WrittenFiles IMergeTreeDataPart::MinMaxIndex::store(
     StorageMetadataPtr metadata_snapshot, IDataPartStorage & part_storage, Checksums & out_checksums, const MergeTreeSettingsPtr & storage_settings) const
 {
-    return store(MergeTreeData::getMinMaxColumns(metadata_snapshot->getPartitionKey(), storage_settings), part_storage, out_checksums, storage_settings);
+    return store(MergeTreeData::getMinMaxColumns(*metadata_snapshot, storage_settings), part_storage, out_checksums, storage_settings);
 }
 
 IMergeTreeDataPart::MinMaxIndex::WrittenFiles IMergeTreeDataPart::MinMaxIndex::store(
@@ -416,7 +415,7 @@ void IMergeTreeDataPart::MinMaxIndex::repairInheritedBlockColumns(const IMergeTr
     if (!initialized || source_part.isProjectionPart() || source_info.isPatch())
         return;
 
-    const auto columns = MergeTreeData::getMinMaxColumns(metadata_snapshot->getPartitionKey(), source_part.storage.getSettings());
+    const auto columns = MergeTreeData::getMinMaxColumns(*metadata_snapshot, source_part.storage.getSettings());
 
     /// The inherited index may be narrower than the current set of minmax columns: the block columns are
     /// appended to the set when `part_minmax_index_columns` is widened, and changing the setting does not
@@ -452,13 +451,12 @@ Names IMergeTreeDataPart::MinMaxIndex::getProbablyWrittenFiles(const IMergeTreeD
         return {};
 
     const auto metadata_snapshot = part.getMetadataSnapshot();
-    const auto & partition_key = metadata_snapshot->getPartitionKey();
     const auto data_settings = part.storage.getSettings();
     const auto & data_part_storage = part.getDataPartStorage();
 
     /// The hyperrectangle may hold more columns than the current setting prescribes (a wider index that
     /// has not been re-materialized yet), so clamp to what `store` actually writes: its leading prefix.
-    auto minmax_columns = MergeTreeData::getMinMaxColumns(partition_key, data_settings);
+    auto minmax_columns = MergeTreeData::getMinMaxColumns(*metadata_snapshot, data_settings);
     if (minmax_columns.size() > hyperrectangle.size())
         minmax_columns.resize(hyperrectangle.size());
 
@@ -1426,13 +1424,9 @@ std::shared_ptr<StatisticsCacheCell> IMergeTreeDataPart::loadStatisticsFile(
     }
 }
 
-ColumnsStatistics IMergeTreeDataPart::loadStatistics(const NameSet & required_columns, StatisticsCache * cache) const
+std::vector<std::pair<String, const ColumnDescription *>> IMergeTreeDataPart::getStatisticsFilesToLoad(
+    const NameSet & required_columns, const PackedFilesReader * packed_reader) const
 {
-    auto component_guard = Coordination::setCurrentComponent("IMergeTreeDataPart::loadStatistics");
-
-    /// The list of statistics files is known without reading them: it is the index of the packed
-    /// archive, which is read once per part, or the checksums of a part that stores every file separately.
-    const PackedFilesReader * packed_reader = getStatisticsPackedReader();
     const auto & all_columns = getColumnsDescription();
 
     /// Pairs of a statistics file and the column it belongs to.
@@ -1484,6 +1478,18 @@ ColumnsStatistics IMergeTreeDataPart::loadStatistics(const NameSet & required_co
             if (const auto * column_desc = getColumnForStatisticsFile(filename, all_columns))
                 files_to_load.emplace_back(std::move(filename), column_desc);
     }
+
+    return files_to_load;
+}
+
+ColumnsStatistics IMergeTreeDataPart::loadStatistics(const NameSet & required_columns, StatisticsCache * cache) const
+{
+    auto component_guard = Coordination::setCurrentComponent("IMergeTreeDataPart::loadStatistics");
+
+    /// The list of statistics files is known without reading them: it is the index of the packed
+    /// archive, which is read once per part, or the checksums of a part that stores every file separately.
+    const PackedFilesReader * packed_reader = getStatisticsPackedReader();
+    const auto files_to_load = getStatisticsFilesToLoad(required_columns, packed_reader);
 
     /// `clearCaches` is one-shot: once it has run, nothing evicts the entries of this part again,
     /// so a part whose caches are cleared must not fill the cache any more.
@@ -1569,6 +1575,16 @@ String IMergeTreeDataPart::getPathForCacheKey() const
 
 Estimates IMergeTreeDataPart::getEstimates(const NameSet & required_columns) const
 {
+    return *getEstimatesImpl(required_columns, /* only_from_memory = */ false);
+}
+
+std::optional<Estimates> IMergeTreeDataPart::tryGetEstimatesFromMemory(const NameSet & required_columns) const
+{
+    return getEstimatesImpl(required_columns, /* only_from_memory = */ true);
+}
+
+std::optional<Estimates> IMergeTreeDataPart::getEstimatesImpl(const NameSet & required_columns, bool only_from_memory) const
+{
     std::lock_guard lock(estimates_mutex);
 
     if (estimates_complete)
@@ -1587,7 +1603,19 @@ Estimates IMergeTreeDataPart::getEstimates(const NameSet & required_columns) con
     /// The statistics themselves are owned by the statistics cache; only the estimates map is
     /// kept on the part (until reload), so build it in the dedicated arena, like the rest of the
     /// part's metadata.
-    auto statistics = loadStatistics(columns_to_load, storage.getContext()->getStatisticsCache().get());
+    auto statistics_cache = storage.getContext()->getStatisticsCache();
+    ColumnsStatistics statistics;
+    if (only_from_memory)
+    {
+        auto cached_statistics = tryLoadStatisticsFromCache(columns_to_load, statistics_cache.get());
+        if (!cached_statistics)
+            return std::nullopt;
+        statistics = std::move(*cached_statistics);
+    }
+    else
+    {
+        statistics = loadStatistics(columns_to_load, statistics_cache.get());
+    }
 
     {
         ScopedJemallocThreadArena mergetree_arena_scope(JemallocMergeTreeArena::getArenaIndex());
@@ -1605,6 +1633,77 @@ Estimates IMergeTreeDataPart::getEstimates(const NameSet & required_columns) con
         }
     }
     return estimates;
+}
+
+bool IMergeTreeDataPart::areStatisticsCached(const NameSet & required_columns, const StatisticsCache * cache) const
+{
+    /// A part whose caches are cleared does not use the cache any more, see `loadStatistics`.
+    if (!cache || cleared_data_in_caches || required_columns.empty())
+        return false;
+
+    /// The index of the packed archive must not be read here: if it is not loaded yet, the statistics
+    /// of the part have not been read and the files of the uncached columns are assumed to exist.
+    const bool is_packed = checksums.has(String(ColumnsStatistics::FILENAME));
+    const PackedFilesReader * packed_reader = nullptr;
+    if (is_packed)
+    {
+        std::lock_guard lock(statistics_reader_mutex);
+        packed_reader = statistics_reader.get();
+    }
+
+    const auto & all_columns = getColumnsDescription();
+    const String part_path = getPathForCacheKey();
+
+    auto is_cached = [&](const String & column_name)
+    {
+        if (!all_columns.tryGet(column_name) || cache->contains(StatisticsCache::hash(part_path, column_name)))
+            return true;
+
+        const String filename = getStatisticsFilename(column_name);
+        if (is_packed)
+            return packed_reader && !packed_reader->exists(filename);
+        return !checksums.has(filename);
+    };
+
+    for (const auto & column_name : required_columns)
+    {
+        if (!is_cached(column_name))
+            return false;
+        /// `loadStatistics` also loads the statistics of the parent column of a `.null` subcolumn.
+        if (column_name.ends_with(".null")
+            && !is_cached(column_name.substr(0, column_name.size() - std::string_view(".null").size())))
+            return false;
+    }
+
+    return true;
+}
+
+std::optional<ColumnsStatistics> IMergeTreeDataPart::tryLoadStatisticsFromCache(const NameSet & required_columns, StatisticsCache * cache) const
+{
+    if (!cache || cleared_data_in_caches)
+        return std::nullopt;
+
+    /// The index of the packed archive is read from disk on first access, so the statistics are not in memory until it is read.
+    const PackedFilesReader * packed_reader = nullptr;
+    if (checksums.has(String(ColumnsStatistics::FILENAME)))
+    {
+        std::lock_guard lock(statistics_reader_mutex);
+        if (!statistics_reader)
+            return std::nullopt;
+        packed_reader = statistics_reader.get();
+    }
+
+    const String part_path = getPathForCacheKey();
+    ColumnsStatistics result;
+    for (const auto & [filename, column_desc] : getStatisticsFilesToLoad(required_columns, packed_reader))
+    {
+        auto cell = cache->get(StatisticsCache::hash(part_path, column_desc->name));
+        if (!cell)
+            return std::nullopt;
+        if (cell->stats)
+            result.emplace(column_desc->name, cell->stats);
+    }
+    return result;
 }
 
 void IMergeTreeDataPart::setEstimates(const Estimates & new_estimates)
@@ -2998,7 +3097,17 @@ void IMergeTreeDataPart::loadColumns(bool require, bool load_metadata_version)
 
     SerializationInfoByName infos({});
     if (auto serialization_file = readFileIfExists(SERIALIZATION_FILE_NAME))
-        infos = SerializationInfoByName::readJSON(loaded_columns, *serialization_file);
+    {
+        try
+        {
+            infos = SerializationInfoByName::readJSON(loaded_columns, *serialization_file);
+        }
+        catch (Exception & e)
+        {
+            e.addMessage("While reading {} of part {}", SERIALIZATION_FILE_NAME, name);
+            throw;
+        }
+    }
 
     std::optional<int32_t> loaded_metadata_version;
     if (load_metadata_version)
@@ -3767,9 +3876,18 @@ ColumnSize IMergeTreeDataPart::getSubcolumnSize(const String & subcolumn_name) c
         return *size;
 
     /// If not, calculate the size of the subcolumn on disk and put it to cache.
-    auto size = calculateSubcolumnSize(subcolumn_name);
+    auto size = calculateSubcolumnSizes(NamesAndTypesList{getColumn(subcolumn_name)}).front();
     subcolumns_sizes_cache.add(subcolumn_name, size);
     return size;
+}
+
+std::vector<ColumnSize> IMergeTreeDataPart::getSubcolumnSizes(const NamesAndTypesList & subcolumns) const
+{
+    auto sizes = calculateSubcolumnSizes(subcolumns);
+    size_t i = 0;
+    for (const auto & subcolumn : subcolumns)
+        subcolumns_sizes_cache.add(subcolumn.name, sizes[i++]);
+    return sizes;
 }
 
 ColumnSize IMergeTreeDataPart::getTotalColumnsSize() const
@@ -4034,11 +4152,6 @@ bool IMergeTreeDataPart::hasBrokenProjection(const String & projection_name) con
     if (it == projection_parts.end())
         return false;
     return it->second->is_broken;
-}
-
-bool IMergeTreeDataPart::hasUnloadedProjection(const String & projection_name) const
-{
-    return !hasProjection(projection_name) && checksums.has(projection_name + ".proj");
 }
 
 void IMergeTreeDataPart::setBrokenReason(const String & message, int code) const

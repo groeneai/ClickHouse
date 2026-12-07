@@ -7,6 +7,7 @@
 #include <Core/NamesAndTypes.h>
 #include <Storages/MergeTree/ColumnsCache.h>
 #include <Storages/MergeTree/IMergeTreeReader.h>
+#include <Storages/MergeTree/StreamWithSizeHint.h>
 
 
 namespace DB
@@ -50,8 +51,12 @@ public:
 
     void updateReadRequestMap(MarkRangesPtr request_map) override;
 
-    /// Return map (column to read) -> (list of all streams required to read this column).
-    std::unordered_map<String, std::vector<String>> getAllColumnsSubstreams();
+    /// Return map (requested column name) -> (list of all streams required to read this column, each stream once; the
+    /// size hints of a stream reported several times are summed).
+    std::unordered_map<String, std::vector<StreamWithSizeHint>> getAllColumnsSubstreams();
+
+    void registerReadRanges() override;
+    void setReadRangesRegistry(ReadRangesRegistryPtr registry) override;
 
 private:
     /// Prefixes or data of a single column can be deserialized in parallel from different streams, so
@@ -72,6 +77,7 @@ private:
         void release(const String & stream_name);
         /// Valid only while no task runs: a running task can `release` streams.
         std::vector<MergeTreeReaderStream *> getAll() const;
+        void forEach(const std::function<void(const String & stream_name, MergeTreeReaderStream & stream)> & callback) const;
 
         bool isPrefetched(const String & stream_name) const;
         void markPrefetched(const String & stream_name);
@@ -86,36 +92,17 @@ private:
 
     FileStreams streams;
 
-    struct StreamInfo
+    /// Read by stream since the last `registerReadRanges`, see `CompressedReadBufferBase::setRangesReadSink`. The buffer
+    /// of each stream appends to the ranges of its own stream; the map is guarded.
+    struct StreamRangesRead
     {
-        /// The name of the stream, or `std::nullopt` if the part doesn't have it.
-        std::optional<String> name;
-        /// The element of `avg_value_size_hints` for the stream, found on first use.
-        double * avg_value_size_hint = nullptr;
+        CompressedBlockRanges ranges;
+        /// Of `read_ranges_registry`, looked up at the first flush.
+        ReadRangesRegistry::ReadRanges * read_ranges = nullptr;
     };
-
-    /// The fields of a substream that the name of its stream may depend on.
-    struct SubstreamKey
-    {
-        ISerialization::Substream::Type type;
-        String variant_element_name;
-        String name_of_substream;
-        String object_path_name;
-        size_t bucket;
-    };
-
-    struct StreamInfoEntry
-    {
-        String column_name;
-        std::vector<SubstreamKey> substream_path;
-        StreamInfo info;
-    };
-
-    /// Guards `streams_info`: substreams of a single column can be deserialized in parallel.
-    std::mutex streams_info_mutex;
-    /// Keyed by a hash of the column name and the substream path, the entries are compared exactly.
-    /// The elements are never moved or erased, so references to them stay valid.
-    std::unordered_multimap<UInt64, StreamInfoEntry> streams_info;
+    std::mutex ranges_read_mutex;
+    std::unordered_map<String, StreamRangesRead> ranges_read;
+    CompressedBlockRanges & getRangesRead(const String & stream_name);
 
     /// Which columns a read of the part touches, and whether their streams continue from where the
     /// previous read left them or seek to the mark. Returns nothing for a column that is not read.
@@ -139,26 +126,19 @@ private:
         const NameAndTypePair & name_and_type,
         const SerializationPtr & serialization);
 
+    /// Only the part's own serialization tells a stream it lacks by design from a subcolumn its type lacks.
+    bool isReadWithTypeInPart(const NameAndTypePair & name_and_type) const;
+
     ReadBuffer * getStream(
         bool seek_to_start,
         const ISerialization::SubstreamPath & substream_path,
-        const std::optional<String> & stream_name,
+        const MergeTreeDataPartChecksums & checksums,
         const NameAndTypePair & name_and_type,
         size_t from_mark,
         bool seek_to_mark,
         ISerialization::SubstreamsCache & cache);
 
     MergeTreeReaderStream & getOrAddStream(const ISerialization::SubstreamPath & substream_path, const String & stream_name);
-
-    /// Returns the information about the stream for the substream of the column.
-    /// Building the name of a stream is expensive (escaping, splitting of nested names, lookups in checksums) and the name is
-    /// requested several times for every substream on every read, so the results are memoized for the lifetime of the reader.
-    StreamInfo & getStreamInfo(const NameAndTypePair & name_and_type, const ISerialization::SubstreamPath & substream_path);
-    const std::optional<String> & getStreamName(const NameAndTypePair & name_and_type, const ISerialization::SubstreamPath & substream_path)
-    {
-        return getStreamInfo(name_and_type, substream_path).name;
-    }
-    double & getAvgValueSizeHint(StreamInfo & stream_info);
 
     void readData(
         const NameAndTypePair & name_and_type,

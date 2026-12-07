@@ -12,6 +12,14 @@ class ColumnMapper;
 namespace DB::Parquet
 {
 
+/// Checks that the schema tree, as described by the `num_children` fields from the file, fits in
+/// `FileMetaData::schema`. `Reader::readFileMetaData` calls it, and the code that walks the schema
+/// (`SchemaConverter`, `schemaHasLeaf`) relies on it for bounds.
+void checkSchemaTree(const parq::FileMetaData & file_metadata);
+
+/// Whether the schema has a primitive column with this path, the names of its elements joined with '.'.
+bool schemaHasLeaf(const parq::FileMetaData & file_metadata, std::string_view path);
+
 /// Converting parquet schema to clickhouse schema + information for decoding.
 /// Used both for schema inference and for reading.
 struct SchemaConverter
@@ -147,7 +155,7 @@ private:
     bool processSubtreeDynamic(TraversalNode & node);
 
     void processPrimitiveColumn(
-        const parq::SchemaElement & element, DataTypePtr type_hint, bool time_as_stored_integer,
+        const parq::SchemaElement & element, DataTypePtr type_hint,
         PageDecoderInfo & out_decoder, DataTypePtr & out_decoded_type,
         DataTypePtr & out_inferred_type, std::optional<GeoColumnMetadata> geo_metadata) const;
 

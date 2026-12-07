@@ -880,6 +880,7 @@ void TCPHandler::runImpl()
                         try
                         {
                             const auto announcement_mode = announcement.mode;
+                            const bool wants_analyzed_ranges = announcement.wants_analyzed_ranges;
                             sendMergeTreeAllRangesAnnouncement(*query_state, std::move(announcement));
                             ProfileEvents::increment(ProfileEvents::MergeTreeAllRangesAnnouncementsSent);
                             ProfileEvents::increment(
@@ -889,10 +890,13 @@ void TCPHandler::runImpl()
                             if (client_parallel_replicas_protocol_version < DBMS_PARALLEL_REPLICAS_MIN_VERSION_WITH_ANNOUNCEMENT_RESPONSE)
                                 return std::nullopt;
 
-                            /// `Default` mode callers discard the response; the initiator side skips
-                            /// sending it (see `RemoteQueryExecutor::processMergeTreeInitialReadAnnouncement`).
+                            /// In `Default` mode the initiator sends the response only when it was asked for the
+                            /// analyzed ranges (see `RemoteQueryExecutor::processMergeTreeInitialReadAnnouncement`),
+                            /// which an initiator older than this field cannot have been.
                             /// Don't block on a packet that will never arrive.
-                            if (announcement_mode == CoordinationMode::Default)
+                            if (announcement_mode == CoordinationMode::Default
+                                && (!wants_analyzed_ranges
+                                    || client_parallel_replicas_protocol_version < DBMS_PARALLEL_REPLICAS_MIN_VERSION_WITH_ANALYZED_RANGES_REQUEST))
                                 return std::nullopt;
 
                             return receiveAllRangesAnnouncementResponse(*query_state);
@@ -2793,6 +2797,10 @@ void TCPHandler::processQuery(std::shared_ptr<QueryState> & state)
         throw exception; /// NOLINT
 #endif
     }
+    /// `TCP_INTERSERVER` passed with `ClientInfo` in a `Query` packet is not trusted:
+    /// only a connection that uses the cluster secret is interserver.
+    else if (client_info.interface == ClientInfo::Interface::TCP_INTERSERVER)
+        client_info.interface = ClientInfo::Interface::TCP;
 
     /// `client_info` is what the upstream sent us about itself; the parallel-replicas protocol
     /// version, however, is negotiated at hello time per-connection — not over the wire as part of
@@ -2954,8 +2962,10 @@ bool TCPHandler::processData(QueryState & state, bool scalar)
 
     if (scalar)
     {
-        /// Scalar value
-        state.query_context->addScalar(temporary_id.table_name, block);
+        /// Scalar value received from the client over the wire. It must not be trusted as a
+        /// server-computed scalar-subquery result (see Context::addClientScalar): otherwise a client
+        /// could name it with a row policy's scalar-subquery hash and forge the policy's result.
+        state.query_context->addClientScalar(temporary_id.table_name, block);
     }
     else if (!state.need_receive_data_for_insert && !state.need_receive_data_for_input)
     {
@@ -3028,7 +3038,12 @@ bool TCPHandler::skipDataPacket(QueryState & state)
     else
         maybe_compressed_in = in;
 
-    NativeReader skip_block_in(*maybe_compressed_in, client_tcp_protocol_version, getNativeWireFormatSettings(state.query_context));
+    /// Skipped data is held to the same serialization kinds as data that `initBlockInput` reads.
+    NativeReader skip_block_in(
+        *maybe_compressed_in,
+        client_tcp_protocol_version,
+        getNativeWireFormatSettings(state.query_context),
+        ISerialization::KindSet{ISerialization::Kind::DEFAULT});
     bool has_rows = !skip_block_in.read().empty();
 
     state.at_packet_boundary = true;
@@ -3054,11 +3069,15 @@ void TCPHandler::initBlockInput(QueryState & state)
         else if (state.need_receive_data_for_input)
             header = state.input_header;
 
+        /// Only the default kind: senders materialize, and the consumers `assert_cast` columns to the declared type.
+        /// No peer is exempt: `query_kind` is declared by the client, and an initiator forwards client data to shards.
         state.block_in = std::make_unique<NativeReader>(
             *state.maybe_compressed_in,
             header,
             client_tcp_protocol_version,
-            getNativeWireFormatSettings(state.query_context));
+            getNativeWireFormatSettings(state.query_context),
+            /*block_missing_values_=*/ nullptr,
+            ISerialization::KindSet{ISerialization::Kind::DEFAULT});
     }
 }
 

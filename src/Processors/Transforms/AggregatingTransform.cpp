@@ -48,6 +48,7 @@ namespace ErrorCodes
 {
     extern const int UNKNOWN_AGGREGATED_DATA_VARIANT;
     extern const int LOGICAL_ERROR;
+    extern const int ABORTED;
 }
 
 ManyAggregatedData::~ManyAggregatedData()
@@ -1516,9 +1517,13 @@ void AggregatingTransform::capturePerStreamKeptKeysSeed()
 {
     const auto & aggregator_params = params->params;
 
-    /// Only for the cutoff of the trivial `GROUP BY ... LIMIT` optimization, and only when the
-    /// table can actually be flushed to disk: the seed is needed to re-fill it after the flush.
-    /// Scheduler spills are possible even with `max_bytes_before_external_group_by` disabled.
+    /// Only for the cutoff of the trivial `GROUP BY ... LIMIT` optimization, which caps the
+    /// stream at exactly `max_rows_to_group_by` keys and only lets a table already restricted to
+    /// them spill, and only when the table can actually be flushed to disk: the seed is needed to
+    /// re-fill it after the flush. Scheduler spills are possible even with
+    /// `max_bytes_before_external_group_by` disabled.
+    /// A plain `max_rows_to_group_by` cap keeps whatever the crossing block brought in and needs
+    /// no rebuild, so there the `Aggregator` snapshots the keys during the flush itself.
     if (!aggregator_params.shared_kept_keys_for_overflow_any || !aggregator_params.tmp_data_scope)
         return;
 
@@ -1689,6 +1694,12 @@ void AggregatingTransform::initGenerate()
 
     if (adaptive_spillable)
         adaptive_spillable->finish();
+
+    /// A scheduled spill that failed on an already finished producer may have left keys with
+    /// null states in the shared table, and the executor may not have cancelled this transform
+    /// yet. Nothing below may merge or write that table.
+    if (adaptive_context && adaptive_context->session->shared_table_broken.load(std::memory_order_acquire))
+        throw Exception(ErrorCodes::ABORTED, "Adaptive aggregation cannot finish: a drain into its shared table failed");
 
     /// If the kept-keys cutoff froze, restrict the variants of the streams that finished
     /// consuming before discovering the freeze: they still hold arbitrary keys whose merged

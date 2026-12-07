@@ -20,7 +20,6 @@ namespace CurrentMetrics
 
 namespace ProfileEvents
 {
-    extern const Event FilteringMarksWithPrimaryKeyMicroseconds;
     extern const Event FilteringMarksWithSecondaryKeysMicroseconds;
     extern const Event SelectedMarks;
     extern const Event SelectedRanges;
@@ -79,13 +78,6 @@ void MergeTreeSkipIndexReader::setTopKPrimaryKeyPruning(size_t primary_key_colum
     top_k_threshold_tracker = std::move(tracker);
 }
 
-void MergeTreeSkipIndexReader::setPrimaryKeyCondition(
-    ConditionTemplate<KeyCondition>::Ptr key_condition_, std::vector<std::optional<size_t>> primary_key_to_minmax_slot_)
-{
-    primary_key_condition = std::move(key_condition_);
-    primary_key_to_minmax_slot = std::move(primary_key_to_minmax_slot_);
-}
-
 bool MergeTreeSkipIndexReader::hasRuntimeFilters() const
 {
     /// The dynamic predicate can prune only through the primary key or dynamic skip indexes.
@@ -101,25 +93,6 @@ SkipIndexReadResultPtr MergeTreeSkipIndexReader::read(
     CurrentMetrics::Increment metric(CurrentMetrics::FilteringMarksWithSecondaryKeys);
 
     auto ranges = input.ranges;
-    if (primary_key_condition && metadata_snapshot->hasPrimaryKey() && !ranges.empty())
-    {
-        if (auto data_part = part_info->getDataPart())
-        {
-            ProfileEventTimeIncrement<Microseconds> watch(ProfileEvents::FilteringMarksWithPrimaryKeyMicroseconds);
-            ranges = MergeTreeDataSelectExecutor::markRangesFromPKRange(
-                data_part,
-                ranges,
-                input.part_starting_offset_in_query,
-                metadata_snapshot,
-                primary_key_condition->generateForPart(data_part),
-                /*part_offset_condition=*/nullptr,
-                /*total_offset_condition=*/nullptr,
-                /*exact_ranges=*/nullptr,
-                primary_key_to_minmax_slot.empty() ? nullptr : &primary_key_to_minmax_slot,
-                context->getSettingsRef(),
-                log);
-        }
-    }
     [[maybe_unused]] size_t total_granules = ranges.getNumberOfMarks();
 
     IndexGranulesMap index_granules;
@@ -290,8 +263,8 @@ SkipIndexReadResultPtr MergeTreeSkipIndexReader::read(
         res->threshold_tracker = skip_indexes.threshold_tracker;
     }
 
-    res->may_skip_granules_besides_top_k_primary_key = !skip_indexes.useful_indices.empty() || use_for_disjunctions || hasRuntimeFilters()
-        || res->min_max_index_for_top_k || primary_key_condition != nullptr;
+    res->may_skip_granules_besides_top_k_primary_key
+        = !skip_indexes.useful_indices.empty() || use_for_disjunctions || hasRuntimeFilters() || res->min_max_index_for_top_k;
 
     /// Projection parts have a primary key of their own, which the position was not computed for.
     if (top_k_primary_key_column_position && top_k_threshold_tracker && !part_info->isProjectionPart())
@@ -593,39 +566,49 @@ ProjectionIndexBitmapPtr SingleProjectionIndexReader::read(const RangesInDataPar
 
     /// Start reading chunks from the projection index reader.
     /// Each chunk contains a column of UInt64 offsets that we insert into the bitmap.
-    while (!processor->is_cancelled && !task->isFinished())
+    try
     {
-        auto chunk = processor->readCurrentTask(*task, algorithm);
-        if (chunk.chunk)
+        while (!processor->is_cancelled && !task->isFinished())
         {
-            if (chunk.chunk.getNumRows() > 0)
+            auto chunk = processor->readCurrentTask(*task, algorithm);
+            if (chunk.chunk)
             {
-                chassert(chunk.chunk.getColumns().size() == 1);
-                auto offset_column = chunk.chunk.getColumns()[0]->convertToFullIfWrapped()->convertToFullColumnIfLowCardinality();
-                const auto & offsets = assert_cast<const ColumnUInt64 &>(*offset_column);
-
-                auto add_offsets = [&]<typename Offset>(Offset)
+                if (chunk.chunk.getNumRows() > 0)
                 {
-                    if (ranges.parent_ranges.isContiguousFullRange())
+                    chassert(chunk.chunk.getColumns().size() == 1);
+                    auto offset_column = chunk.chunk.getColumns()[0]->convertToFullIfWrapped()->convertToFullColumnIfLowCardinality();
+                    const auto & offsets = assert_cast<const ColumnUInt64 &>(*offset_column);
+
+                    auto add_offsets = [&]<typename Offset>(Offset)
                     {
-                        for (auto offset : offsets.getData())
-                            res->add<Offset>(static_cast<Offset>(offset));
-                    }
-                    else
-                    {
-                        for (auto offset : offsets.getData())
+                        if (ranges.parent_ranges.isContiguousFullRange())
                         {
-                            if (ranges.parent_ranges.contains(offset))
+                            for (auto offset : offsets.getData())
                                 res->add<Offset>(static_cast<Offset>(offset));
                         }
-                    }
-                };
-                if (can_use_32bit_part_offset)
-                    add_offsets(UInt32{});
-                else
-                    add_offsets(UInt64{});
+                        else
+                        {
+                            for (auto offset : offsets.getData())
+                            {
+                                if (ranges.parent_ranges.contains(offset))
+                                    res->add<Offset>(static_cast<Offset>(offset));
+                            }
+                        }
+                    };
+                    if (can_use_32bit_part_offset)
+                        add_offsets(UInt32{});
+                    else
+                        add_offsets(UInt64{});
+                }
             }
         }
+    }
+    catch (const Exception & e)
+    {
+        /// The filter also runs on rows the query does not read, so a failure only disables the projection index for this part.
+        if (isQueryOuterGuardError(e.code()))
+            throw;
+        return nullptr;
     }
 
     /// If the read was cancelled, return nullptr to avoid using an incomplete index bitmap.
@@ -654,7 +637,7 @@ ProjectionIndexBitmapPtr MergeTreeProjectionIndexReader::read(const RangesInData
         auto & reader = projection_index_readers.at(proj_name);
         auto res = reader.read(ranges);
 
-        /// If any bitmap is incomplete (due to cancellation), the projection index becomes invalid.
+        /// If any bitmap is missing (cancellation, or a filter the projection cannot evaluate), the projection index becomes invalid.
         if (!res)
             return nullptr;
 

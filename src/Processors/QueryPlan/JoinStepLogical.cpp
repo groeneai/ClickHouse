@@ -206,7 +206,7 @@ JoinStepLogical::JoinStepLogical(
     for (const auto * node_after_join : actions_after_join)
     {
         if (!all_nodes_set.contains(node_after_join))
-            throw Exception(ErrorCodes::LOGICAL_ERROR, "Node {} is not in the expression actions dag", fmt::ptr(node_after_join));
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "A node after join is not in the expression actions dag");
     }
 #endif
 }
@@ -526,7 +526,17 @@ JoinStepLogical::analyzeUnneededColumns(const std::vector<size_t> & unneeded_out
         if (node.type == ActionsDAG::ActionType::ARRAY_JOIN)
             roots.push_back(&node);
     const auto is_folded_constant = [](const ActionsDAG::Node * node) { return node->column && !node->children.empty(); };
-    const auto surviving_nodes = findReachableNodes(roots, is_folded_constant);
+    auto surviving_nodes = findReachableNodes(roots, is_folded_constant);
+
+    /// What the join returns, `actions_after_join`, loses the values that do not survive, such as the input under a
+    /// dropped alias. The join has to return a column still, so if none would survive, the first one stays.
+    if (!plan.adds_dummy_output && !actions_after_join.empty()
+        && std::ranges::none_of(actions_after_join, [&](const auto * action) { return surviving_nodes.contains(action); }))
+    {
+        plan.extra_pruning_roots.push_back(actions_after_join.front());
+        roots.push_back(actions_after_join.front());
+        surviving_nodes = findReachableNodes(roots, is_folded_constant);
+    }
 
     plan.removes_any_action = surviving_nodes.size() < actions_dag.getNodes().size();
 
@@ -669,6 +679,13 @@ JoinStepLogical::removeUnusedColumns(const std::vector<size_t> & unneeded_output
         });
 
     dag_outputs.swap(new_outputs);
+
+    /// Removing the unused actions may remove a value the join returns without outputting it, such as the input under
+    /// a dropped alias.
+    std::unordered_set<const ActionsDAG::Node *> remaining_nodes;
+    for (const auto & node : actions_dag.getNodes())
+        remaining_nodes.insert(&node);
+    std::erase_if(new_actions_after_join, [&](const auto * action) { return !remaining_nodes.contains(action); });
     actions_after_join = std::move(new_actions_after_join);
 
     for (size_t side = 0; side < 2; ++side)
@@ -696,6 +713,23 @@ JoinStepLogical::removeUnusedColumns(const std::vector<size_t> & unneeded_output
         updateInputHeaders({inputs[0].header, inputs[1].header});
 
     return result;
+}
+
+void JoinStepLogical::addPassThroughColumn(const ColumnWithTypeAndName & column, JoinTableSide side)
+{
+    const auto * input = expression_actions.addInput(column.name, column.type, side == JoinTableSide::Left ? 0 : 1).getNode();
+    actions_after_join.push_back(input);
+    expression_actions.getActionsDAG()->getOutputs().push_back(input);
+}
+
+void JoinStepLogical::addInputToOutputs(const ActionsDAG::Node * input)
+{
+    if (input->type != ActionsDAG::ActionType::INPUT
+        || std::ranges::find(expression_actions.getActionsDAG()->getInputs(), input) == expression_actions.getActionsDAG()->getInputs().end())
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "{} is not an input of the join", input->result_name);
+
+    actions_after_join.push_back(input);
+    expression_actions.getActionsDAG()->getOutputs().push_back(input);
 }
 
 void JoinStepLogical::updateOutputHeader()
@@ -726,9 +760,14 @@ void JoinStepLogical::updateOutputHeader()
     output_header = std::make_shared<const Block>(std::move(header));
 }
 
+bool JoinStepLogical::isDummyResultColumn(const ActionsDAG::Node & node)
+{
+    return node.result_name == join_dummy_result_name;
+}
+
 bool JoinStepLogical::isDummyColumnOfThisStep(const ActionsDAG::Node * node) const
 {
-    return node->result_name == join_dummy_result_name && JoinActionRef(node, expression_actions).fromNone();
+    return isDummyResultColumn(*node) && JoinActionRef(node, expression_actions).fromNone();
 }
 
 JoinStepLogicalLookup::JoinStepLogicalLookup(QueryPlan child_plan_, PreparedJoinStorage prepared_join_storage_, bool use_nulls_)
@@ -2020,8 +2059,10 @@ static QueryPlanNode buildPhysicalJoinImpl(
             eligible_conditions += tryGetIEJoinKeyCondition(condition).has_value();
         if (eligible_conditions > 2)
         {
-            planning_context.left_column_stats = QueryPlanOptimizations::estimateReadRowsCount(*children[0]).column_stats;
-            planning_context.right_column_stats = QueryPlanOptimizations::estimateReadRowsCount(*children[1]).column_stats;
+            const QueryPlanOptimizations::RelationStatsOptions stats_options{
+                .find_single_node_read = &optimization_settings.find_single_node_read};
+            planning_context.left_column_stats = QueryPlanOptimizations::estimateReadRowsCount(*children[0], stats_options).column_stats;
+            planning_context.right_column_stats = QueryPlanOptimizations::estimateReadRowsCount(*children[1], stats_options).column_stats;
         }
     }
 
@@ -2545,13 +2586,21 @@ void JoinStepLogical::buildPhysicalJoin(
         throw Exception(ErrorCodes::LOGICAL_ERROR, "Expected JoinStepLogical, got {}", !join_step ? "nullptr" : "empty children");
     }
 
+    /// The planned algorithm goes first, the user's list stays its fallback.
+    auto join_settings = join_step->join_settings;
+    if (const auto planned = join_step->planned_algorithm)
+    {
+        std::erase(join_settings.join_algorithms, *planned);
+        join_settings.join_algorithms.insert(join_settings.join_algorithms.begin(), *planned);
+    }
+
     UInt64 hash_table_key_hash = optimization_settings.collect_hash_table_stats_during_joins ? join_step->getRightHashTableCacheKey() : 0;
     UInt64 join_output_key_hash = optimization_settings.collect_hash_table_stats_during_joins ? join_step->getJoinOutputCacheKey() : 0;
 
     if (!join_step->join_algorithm_params)
     {
         join_step->join_algorithm_params = std::make_unique<JoinAlgorithmParams>(
-            join_step->join_settings,
+            join_settings,
             optimization_settings.max_threads,
             hash_table_key_hash,
             join_output_key_hash,
@@ -2589,7 +2638,7 @@ void JoinStepLogical::buildPhysicalJoin(
         node.children,
         join_step->join_operator,
         std::move(join_step->expression_actions),
-        join_step->join_settings,
+        join_settings,
         *join_step->join_algorithm_params,
         join_step->sorting_settings,
         join_step->actions_after_join,
@@ -2917,6 +2966,9 @@ void JoinStepLogical::serialize(Serialization & ctx) const
             optimizer_flags |= 1;
         if (runtime_filter_declined_small_probe)
             optimizer_flags |= 2;
+        /// Only `full_sorting_merge` is ever planned.
+        if (planned_algorithm == JoinAlgorithm::FULL_SORTING_MERGE)
+            optimizer_flags |= 4;
         writeIntBinary(optimizer_flags, ctx.out);
     }
 }
@@ -2991,6 +3043,8 @@ QueryPlanStepPtr JoinStepLogical::deserialize(Deserialization & ctx)
 
         step->optimized = bool(optimizer_flags & 1);
         step->runtime_filter_declined_small_probe = bool(optimizer_flags & 2);
+        if (optimizer_flags & 4)
+            step->planned_algorithm = JoinAlgorithm::FULL_SORTING_MERGE;
     }
     return step;
 }
@@ -3047,6 +3101,7 @@ QueryPlanStepPtr JoinStepLogical::clone() const
     result_step->right_relation = right_relation;
     result_step->table_stats_hint = table_stats_hint;
     result_step->disjunctions_optimization_applied = disjunctions_optimization_applied;
+    result_step->planned_algorithm = planned_algorithm;
 
     return result_step;
 }

@@ -24,6 +24,7 @@
 #include <Processors/Formats/Impl/Parquet/FileLogicalType.h>
 
 #include <array>
+#include <cstring>
 #include <unordered_set>
 #include <fmt/ranges.h>
 
@@ -231,8 +232,6 @@ static void validateFileLogicalTypeGroup(const parq::FileMetaData & file_metadat
 {
     const parq::SchemaElement & group = file_metadata.schema.at(group_schema_idx);
     const size_t first_child_idx = group_schema_idx + 1;
-    if (group.num_children < 0 || size_t(group.num_children) > file_metadata.schema.size() - first_child_idx)
-        throw Exception(ErrorCodes::INCORRECT_DATA, "Parquet schema element {} declares {} children, but only {} schema elements remain in the file", name_for_logging, group.num_children, file_metadata.schema.size() - first_child_idx);
 
     std::unordered_set<std::string_view> seen_names;
     for (size_t i = 0; i < size_t(group.num_children); ++i)
@@ -305,8 +304,6 @@ void SchemaConverter::processSubtree(TraversalNode & node)
 
     if (node.type_hint)
         chassert(node.requested);
-    if (schema_idx >= file_metadata.schema.size())
-        throw Exception(ErrorCodes::INCORRECT_DATA, "Invalid parquet schema tree");
     node.element = &file_metadata.schema.at(schema_idx);
     schema_idx += 1;
 
@@ -506,19 +503,12 @@ bool SchemaConverter::processSubtreePrimitive(TraversalNode & node)
     auto geo_it = geo_columns.find(node.getParquetName());
     auto geo_metadata = geo_it == geo_columns.end() ? std::nullopt : std::optional(geo_it->second);
 
-    /// Iceberg stores only `time` as Parquet TIME, so a column of a file without field ids needs no lookup.
-    bool time_as_stored_integer = false;
-    if (column_mapper && primitive_type_hint && WhichDataType(primitive_type_hint).isInt64())
-        time_as_stored_integer = node.element->__isset.field_id
-            ? column_mapper->isIcebergTimeFieldId(node.element->field_id)
-            : column_mapper->hasIcebergTimeFieldIds();
-
     DataTypePtr inferred_type;
     DataTypePtr decoded_type;
     PageDecoderInfo decoder;
     try
     {
-        processPrimitiveColumn(*node.element, primitive_type_hint, time_as_stored_integer, decoder, decoded_type, inferred_type, geo_metadata);
+        processPrimitiveColumn(*node.element, primitive_type_hint, decoder, decoded_type, inferred_type, geo_metadata);
     }
     catch (Exception & e)
     {
@@ -721,7 +711,7 @@ bool SchemaConverter::processSubtreeArrayInner(TraversalNode & node)
     /// (type_hint is already unwrapped to be element type, because of REPEATED)
     TraversalNode subnode = node.prepareToRecurse(SchemaContext::ListElement, node.type_hint);
 
-    if (column_mapper && schema_idx < file_metadata.schema.size())
+    if (column_mapper)
     {
         const auto & elem_schema = file_metadata.schema.at(schema_idx);
         if (elem_schema.__isset.field_id)
@@ -752,8 +742,6 @@ static bool tupleSubtreeIsAllRequired(const std::vector<parq::SchemaElement> & s
     /// schema is a flattened pre-order tree; num_children counts direct children, laid out
     /// contiguously in pre-order. Walk the root's subtree with an explicit stack of
     /// remaining-children counters for the groups we descended into.
-    if (root_idx >= schema.size())
-        return false;
     std::vector<size_t> stack;
     stack.push_back(size_t(schema.at(root_idx).num_children));
     size_t idx = root_idx + 1;
@@ -764,8 +752,6 @@ static bool tupleSubtreeIsAllRequired(const std::vector<parq::SchemaElement> & s
             stack.pop_back();
             continue;
         }
-        if (idx >= schema.size())
-            return false; // malformed schema; caller handles elsewhere
         stack.back() -= 1;
         const parq::SchemaElement & elem = schema.at(idx);
         if (elem.repetition_type != parq::FieldRepetitionType::REQUIRED)
@@ -777,6 +763,7 @@ static bool tupleSubtreeIsAllRequired(const std::vector<parq::SchemaElement> & s
     return true;
 }
 
+/// The index after the subtree of `schema[idx]`, or `std::nullopt` if the subtree does not fit in `schema`.
 static std::optional<size_t> subtreeEnd(const std::vector<parq::SchemaElement> & schema, size_t idx)
 {
     size_t remaining = 1;
@@ -797,13 +784,65 @@ static std::optional<size_t> subtreeEnd(const std::vector<parq::SchemaElement> &
     return idx;
 }
 
+void checkSchemaTree(const parq::FileMetaData & file_metadata)
+{
+    /// A file without a schema is rejected later, by `SchemaConverter::checkHasColumns`.
+    /// Elements after the tree are ignored, as in Arrow.
+    if (!file_metadata.schema.empty() && !subtreeEnd(file_metadata.schema, 0).has_value())
+        throw Exception(ErrorCodes::INCORRECT_DATA, "Invalid Parquet schema tree: the numbers of children do not match the {} schema elements in the file", file_metadata.schema.size());
+}
+
+bool schemaHasLeaf(const parq::FileMetaData & file_metadata, std::string_view path)
+{
+    const auto & schema = file_metadata.schema;
+    if (schema.size() < 2 || schema[0].num_children <= 0)
+        return false;
+    /// Only the groups whose path is a prefix of `path` are entered, so the stack is not deeper
+    /// than `path` has components, and each element is visited or skipped once.
+    struct Group
+    {
+        size_t remaining_children;
+        /// The length of the prefix of `path` that the path of the group and the '.' after it match.
+        size_t matched;
+    };
+    std::vector<Group> stack{{size_t(schema[0].num_children), 0}};
+    size_t idx = 1;
+    while (!stack.empty())
+    {
+        Group & group = stack.back();
+        if (group.remaining_children == 0)
+        {
+            stack.pop_back();
+            continue;
+        }
+        group.remaining_children -= 1;
+        const parq::SchemaElement & element = schema.at(idx);
+        const std::string_view rest = path.substr(group.matched);
+        if (rest.starts_with(element.name))
+        {
+            if (isPrimitiveNode(element))
+            {
+                if (rest.size() == element.name.size())
+                    return true;
+            }
+            else if (rest.size() > element.name.size() && rest[element.name.size()] == '.')
+            {
+                const size_t matched = group.matched + element.name.size() + 1;
+                stack.push_back({size_t(element.num_children), matched});
+                idx += 1;
+                continue;
+            }
+        }
+        idx = subtreeEnd(schema, idx).value();
+    }
+    return false;
+}
+
 bool SchemaConverter::processSubtreeDynamic(TraversalNode & node)
 {
     if (node.element->num_children != 2 && node.element->num_children != 3)
         return false;
     const size_t num_children = size_t(node.element->num_children);
-    if (num_children > file_metadata.schema.size() - schema_idx)
-        return false;
 
     const bool group_annotated_variant = node.element->logicalType.__isset.VARIANT;
 
@@ -830,10 +869,7 @@ bool SchemaConverter::processSubtreeDynamic(TraversalNode & node)
         schema_idx_of_role[role] = child_schema_idx;
         role_of_child[i] = role;
 
-        std::optional<size_t> end = subtreeEnd(file_metadata.schema, child_schema_idx);
-        if (!end.has_value())
-            return false;
-        child_schema_idx = *end;
+        child_schema_idx = subtreeEnd(file_metadata.schema, child_schema_idx).value();
     }
 
     if (!schema_idx_of_role[Metadata].has_value())
@@ -845,10 +881,17 @@ bool SchemaConverter::processSubtreeDynamic(TraversalNode & node)
     auto is_variant_blob_leaf = [&](size_t idx)
     {
         const parq::SchemaElement & element = file_metadata.schema[idx];
-        return isPrimitiveNode(element)
+        const bool is_blob = isPrimitiveNode(element)
             && element.type == parq::Type::BYTE_ARRAY
             && element.repetition_type != parq::FieldRepetitionType::REPEATED
-            && (group_annotated_variant || (!element.logicalType.__isset.STRING && !element.__isset.converted_type));
+            && !element.__isset.logicalType
+            && !element.__isset.converted_type;
+        if (!is_blob && group_annotated_variant)
+            throw Exception(
+                ErrorCodes::INCORRECT_DATA,
+                "Malformed Parquet variant column {}: `{}` must be an unannotated BYTE_ARRAY leaf",
+                node.getNameForLogging(), element.name);
+        return is_blob;
     };
 
     if (!is_variant_blob_leaf(*schema_idx_of_role[Metadata]))
@@ -1014,11 +1057,6 @@ void SchemaConverter::processSubtreeTuple(TraversalNode & node)
                 throw Exception(ErrorCodes::TYPE_MISMATCH, "Requested type of column {} doesn't match parquet schema: parquet type is Tuple with {} elements, requested type is Tuple with {} elements", node.getNameForLogging(), node.element->num_children, tuple_type_hint->getElements().size());
         }
     }
-
-    /// `num_children` comes directly from untrusted input file, need to sanity-check before doing
-    /// `elements.resize(num_children)`.
-    if (node.element->num_children < 0 || size_t(node.element->num_children) > file_metadata.schema.size() - schema_idx)
-        throw Exception(ErrorCodes::INCORRECT_DATA, "Parquet schema element {} declares {} children, but only {} schema elements remain in the file", node.getNameForLogging(), node.element->num_children, file_metadata.schema.size() - schema_idx);
 
     if (!lookup_by_name && node.requested)
         elements.resize(size_t(node.element->num_children), UINT64_MAX);
@@ -1205,7 +1243,7 @@ std::optional<RequestedIntegerSpace> getRequestedIntegerSpace(const IDataType & 
 }
 
 void SchemaConverter::processPrimitiveColumn(
-    const parq::SchemaElement & element, DataTypePtr type_hint, bool time_as_stored_integer,
+    const parq::SchemaElement & element, DataTypePtr type_hint,
     PageDecoderInfo & out_decoder, DataTypePtr & out_decoded_type,
     DataTypePtr & out_inferred_type, std::optional<GeoColumnMetadata> geo_metadata) const
 {
@@ -1225,6 +1263,14 @@ void SchemaConverter::processPrimitiveColumn(
     /// After parsing, columns are converted (using castColumn) from out_decoded_type to the final
     /// data type. E.g. maybe out_decoded_type is Int32 based on parquet physical type, but
     /// out_inferred_type is Int16 based on schema inference, and castColumn does the conversion.
+
+    /// The physical type is read from the file as an integer and may be out of the range of the enum.
+    /// Check it without loading it as the enum, which would be undefined behavior.
+    Int32 raw_type = 0;
+    static_assert(sizeof(raw_type) == sizeof(element.type));
+    memcpy(&raw_type, &element.type, sizeof(raw_type));
+    if (raw_type < parq::Type::BOOLEAN || raw_type > parq::Type::FIXED_LEN_BYTE_ARRAY)
+        throw Exception(ErrorCodes::INCORRECT_DATA, "Unexpected physical type: {}", raw_type);
 
     parq::Type::type type = element.type;
     std::optional<parq::ConvertedType::type> converted =
@@ -1397,16 +1443,6 @@ void SchemaConverter::processPrimitiveColumn(
         return get_output_type_index() == TypeIndex::String;
     };
 
-    auto set_plain_int64_decoder = [&]
-    {
-        out_inferred_type = std::make_shared<DataTypeInt64>();
-        auto converter = std::make_shared<IntConverter>();
-        converter->input_size = 8;
-        out_decoder.allow_stats = dispatch_int_stats_converter(/*allow_datetime_and_ipv4=*/ false, *converter);
-        out_decoder.allow_hash_filters = allow_int_hash_filters(64, true, 64);
-        out_decoder.fixed_size_converter = std::move(converter);
-    };
-
     /// Escape hatch for reading raw plain-encoded values and bypassing data type stuff.
     /// If type FixedString is requested, and the parquet physical type is a fixed-size type of
     /// matching size, use a trivial FixedSizeConverter.
@@ -1568,12 +1604,6 @@ void SchemaConverter::processPrimitiveColumn(
             scale = 9;
         else
             throw Exception(ErrorCodes::INCORRECT_DATA, "Unexpected timestamp units: {}", thriftToString(element));
-
-        if (time_as_stored_integer && is_time_of_day && scale == 6 && type == parq::Type::INT64)
-        {
-            set_plain_int64_decoder();
-            return;
-        }
 
         if (type != parq::Type::INT64 && type != parq::Type::INT32)
             throw Exception(ErrorCodes::INCORRECT_DATA, "Unexpected physical type for timestamp logical type: {}", thriftToString(element));
@@ -1922,13 +1952,20 @@ void SchemaConverter::processPrimitiveColumn(
         }
         case parq::Type::INT64:
         {
-            set_plain_int64_decoder();
+            out_inferred_type = std::make_shared<DataTypeInt64>();
+            auto converter = std::make_shared<IntConverter>();
+            converter->input_size = 8;
+            out_decoder.allow_stats = dispatch_int_stats_converter(/*allow_datetime_and_ipv4=*/ false, *converter);
+            out_decoder.allow_hash_filters = allow_int_hash_filters(64, true, 64);
+            out_decoder.fixed_size_converter = std::move(converter);
             return;
         }
         case parq::Type::INT96:
         {
             out_inferred_type = std::make_shared<DataTypeDateTime64>(9, "UTC");
-            out_decoder.fixed_size_converter = std::make_shared<Int96Converter>();
+            auto converter = std::make_shared<Int96Converter>();
+            converter->overflow_behavior = options.format.date_time_overflow_behavior;
+            out_decoder.fixed_size_converter = std::move(converter);
             /// (Leaving allow_stats == false because INT96 sort order is undefined.)
             return;
         }

@@ -4,6 +4,7 @@
 #include <DataTypes/DataTypeTuple.h>
 #include <DataTypes/TypeTree.h>
 #include <Functions/IFunction.h>
+#include <Processors/QueryPlan/ArrayJoinStep.h>
 #include <Processors/QueryPlan/ExpressionStep.h>
 #include <Processors/QueryPlan/FilterStep.h>
 #include <Processors/QueryPlan/LimitStep.h>
@@ -144,18 +145,19 @@ size_t tryOptimizeTopK(QueryPlan::Node * parent_node, QueryPlan::Nodes & /*nodes
 
     QueryPlan::Node * node = parent_node;
 
+    /// `topKThroughArrayJoin` moves the sort below `ARRAY JOIN` without a `LIMIT` step, after it checked the `LIMIT`
     auto * limit_step = typeid_cast<LimitStep *>(node->step.get());
-    if (!limit_step)
+    if (!limit_step && !typeid_cast<ArrayJoinStep *>(node->step.get()))
         return 0;
     if (node->children.size() != 1)
         return 0;
 
     /// Cannot support LIMIT 10 WITH TIES because we don't know how many rows will be output
-    if (limit_step->withTies())
+    if (limit_step && limit_step->withTies())
         return 0;
 
     /// TopK filtering can skip source rows, so it is incompatible with exact rows_before_limit_at_least.
-    if (limit_step->alwaysReadTillEnd())
+    if (limit_step && limit_step->alwaysReadTillEnd())
         return 0;
 
     node = node->children.front();
@@ -209,7 +211,7 @@ size_t tryOptimizeTopK(QueryPlan::Node * parent_node, QueryPlan::Nodes & /*nodes
     if (read_from_mergetree_step && read_from_mergetree_step->isQueryWithFinal())
         return 0;
 
-    size_t n = limit_step->getLimitForSorting();
+    size_t n = limit_step ? limit_step->getLimitForSorting() : sorting_step->getLimit();
     if (!n || (settings.max_limit_for_top_k_optimization && n > settings.max_limit_for_top_k_optimization))
         return 0;
 
@@ -484,6 +486,11 @@ void installTopKDynamicFilter(QueryPlan::Node & node, QueryPlan::Nodes & nodes)
     const auto & top_k_filter_info = *read_from_mergetree_step->getTopKFilterInfo();
     read_from_mergetree_step->clearPendingTopKDynamicFilter();
 
+    /// A projection read inherits the stamp but reads a stored `_part_offset` as `_parent_part_offset`.
+    const auto & read_columns = read_from_mergetree_step->getAllColumnNames();
+    if (std::ranges::find(read_columns, top_k_filter_info.column_name) == read_columns.end())
+        return;
+
     auto initial_header = read_from_mergetree_step->getOutputHeader();
 
     auto prewhere_info = buildTopKDynamicFilterPrewhere(read_from_mergetree_step->getPrewhereInfo(), top_k_filter_info);
@@ -493,6 +500,13 @@ void installTopKDynamicFilter(QueryPlan::Node & node, QueryPlan::Nodes & nodes)
     /// The reader resolves the prewhere column by name and then removes it, so the name must not be one the read produces.
     if (initial_header->has(prewhere_info->prewhere_column_name))
         return;
+
+    /// Nor the threshold filter's: the reader does not read a column after PREWHERE when a PREWHERE step
+    /// computes a node of the same name.
+    for (const auto & dag_node : prewhere_info->prewhere_actions.getNodes())
+        if (dag_node.type == ActionsDAG::ActionType::FUNCTION && dag_node.function_base
+            && dag_node.function_base->getName() == "__topKFilter" && initial_header->has(dag_node.result_name))
+            return;
 
     read_from_mergetree_step->updatePrewhereInfo(prewhere_info);
     auto updated_header = read_from_mergetree_step->getOutputHeader();
