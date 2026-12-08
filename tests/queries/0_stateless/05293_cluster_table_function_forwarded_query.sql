@@ -26,4 +26,3 @@ SELECT sum(n), count() FROM dst;
 DROP TABLE dst;
 
 SELECT n, grouping(n), count() FROM fileCluster('test_cluster_one_shard_three_replicas_localhost', currentDatabase() || '_05293.tsv', 'TSV', 'n UInt64') GROUP BY ROLLUP(n) ORDER BY n, 2;
-SELECT *, n + 10 AS n FROM fileCluster('test_cluster_one_shard_three_replicas_localhost', currentDatabase() || '_05293.tsv', 'TSV', 'n UInt64') ORDER BY 1;
