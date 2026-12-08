@@ -22,7 +22,7 @@ CREATE TABLE t_null (s Nullable(String)) ENGINE = MergeTree ORDER BY s SETTINGS 
 INSERT INTO t_null SELECT if(s = 'c', NULL, s) FROM t_str;
 
 CREATE TABLE t_pair (s String, k UInt8) ENGINE = MergeTree ORDER BY (s, k) SETTINGS index_granularity = 1;
-INSERT INTO t_pair SELECT s, k FROM t_str, (SELECT arrayJoin([1, 2]) AS k);
+INSERT INTO t_pair SELECT s, k FROM t_str, (SELECT arrayJoin([1, 2]) AS k) AS ks;
 
 SELECT 'an element without a trailing zero byte';
 SELECT arraySort(groupArray(s)) FROM t_str WHERE s IN (SELECT toFixedString('abcd', 4));
