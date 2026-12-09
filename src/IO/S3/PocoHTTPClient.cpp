@@ -13,11 +13,9 @@
 #include <functional>
 
 #include <Common/logger_useful.h>
-#include <Common/FailPoint.h>
 #include <Common/Stopwatch.h>
 #include <Common/Throttler.h>
 #include <Common/re2.h>
-#include <base/sleep.h>
 #include <IO/Expect404ResponseScope.h>
 #include <IO/GCPOAuth.h>
 #include <IO/HTTPCommon.h>
@@ -95,11 +93,6 @@ namespace DB::ErrorCodes
     extern const int BAD_ARGUMENTS;
 }
 
-namespace DB::FailPoints
-{
-    extern const char s3_slow_response[];
-}
-
 namespace HistogramMetrics
 {
     extern MetricFamily & S3Connect;
@@ -125,6 +118,13 @@ String httpResponseCodeToString(Aws::Http::HttpResponseCode response_code)
     if (response_code == Aws::Http::HttpResponseCode::REQUEST_NOT_MADE)
         return "none (no response from the server)";
     return std::to_string(static_cast<std::underlying_type_t<Aws::Http::HttpResponseCode>>(response_code));
+}
+
+String encodeRequestPath(const String & path)
+{
+    String encoded;
+    Poco::URI::encode(path, "?#:;+@&=%", encoded); /// Poco::URI::RESERVED_QUERY_PARAM without '/' plus percent sign.
+    return encoded;
 }
 
 PocoHTTPClientConfiguration::PocoHTTPClientConfiguration(
@@ -483,7 +483,6 @@ void PocoHTTPClient::makeRequestInternalImpl(
     Aws::Utils::RateLimits::RateLimiterInterface *) const
 {
     LoggerPtr log = getLogger("AWSClient");
-    constexpr UInt64 simulated_network_latency_ms = 50;
 
     auto uri = request.GetUri().GetURIString();
     auto method = getMethod(request);
@@ -593,10 +592,8 @@ void PocoHTTPClient::makeRequestInternalImpl(
               * Therefore we shall encode some symbols "manually" to fit the signatures.
               */
 
-            std::string path_and_query;
+            std::string path_and_query = encodeRequestPath(target_uri.getPath());
             const std::string & query = target_uri.getRawQuery();
-            const std::string reserved = "?#:;+@&=%"; /// Poco::URI::RESERVED_QUERY_PARAM without '/' plus percent sign.
-            Poco::URI::encode(target_uri.getPath(), reserved, path_and_query);
 
             if (!query.empty())
             {
@@ -683,9 +680,6 @@ void PocoHTTPClient::makeRequestInternalImpl(
                 request_body->finalize();
 
                 setTimeouts(*session, getTimeouts(method, first_attempt, /*first_byte*/ false));
-
-                /// Test-only slow-S3 simulation: delay each request after sending and before receiving its response.
-                fiu_do_on(FailPoints::s3_slow_response, { sleepForMilliseconds(simulated_network_latency_ms); });
 
                 if (enable_s3_requests_logging)
                     LOG_TEST(log, "Receiving response...");
