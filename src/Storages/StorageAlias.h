@@ -47,6 +47,10 @@ public:
     /// An empty `column_name` represents table-level access.
     bool isTargetTableGranted(ContextPtr query_context, AccessType access_type, const String & column_name) const;
 
+    /// Returns the database and table names of every table this alias resolves through, in order, i.e. the whole
+    /// chain when the target is itself an Alias. The chain stops at a cycle or at a target that does not exist.
+    std::vector<std::pair<String, String>> getTargetChain() const;
+
     /// Read from target table
     void read(
         QueryPlan & query_plan,
