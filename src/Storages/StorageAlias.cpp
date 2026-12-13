@@ -63,6 +63,24 @@ StoragePtr StorageAlias::getTargetTable(std::optional<TargetAccess> access_check
     return DatabaseCatalog::instance().getTable(StorageID(target_database, target_table), getContext());
 }
 
+std::vector<std::pair<String, String>> StorageAlias::getTargetChain() const
+{
+    std::vector<std::pair<String, String>> chain;
+    std::unordered_set<StorageID, StorageID::DatabaseAndTableNameHash, StorageID::DatabaseAndTableNameEqual> visited;
+    const StorageAlias * alias = this;
+    /// Owns the storage `alias` points into, from the second hop on.
+    StoragePtr alias_holder;
+
+    while (alias && visited.emplace(alias->target_database, alias->target_table).second)
+    {
+        chain.emplace_back(alias->target_database, alias->target_table);
+        alias_holder = alias->tryGetTargetTable();
+        alias = alias_holder ? alias_holder->as<StorageAlias>() : nullptr;
+    }
+
+    return chain;
+}
+
 bool StorageAlias::isTargetTableGranted(ContextPtr query_context, AccessType access_type, const String & column_name) const
 {
     if (!query_context)
