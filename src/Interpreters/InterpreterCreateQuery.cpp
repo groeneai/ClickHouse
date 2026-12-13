@@ -64,6 +64,7 @@
 #include <Storages/StorageProxy.h>
 #include <Storages/StorageInMemoryMetadata.h>
 #include <Storages/StorageReplicatedMergeTree.h>
+#include <Storages/StorageTimeSeries.h>
 #include <Storages/TimeSeries/normalizeTimeSeriesDefinition.h>
 
 #include <Interpreters/Context.h>
@@ -1856,8 +1857,19 @@ void InterpreterCreateQuery::setEngine(ASTCreateQuery & create) const
         /// cannot read all of it. SHOW COLUMNS already shows the rest
         auto check_access_to_inherited_definition = [&](const IAST & definition)
         {
-            if (definition.hasSecretParts())
-                checkAccessToCopyMaskedDefinition(getContext(), as_database_name, as_table_name);
+            if (!definition.hasSecretParts())
+                return;
+            /// Reads of a TimeSeries source go through its target tables, so their row policies apply to it.
+            std::vector<StoragePtr> targets;
+            if (as_create.is_time_series_table)
+            {
+                auto source = resolveStorageProxyLoading(DatabaseCatalog::instance().getTable({as_database_name, as_table_name}, getContext()));
+                if (const auto * time_series = source->as<StorageTimeSeries>())
+                    for (auto kind : StorageTimeSeries::getTargetKinds())
+                        if (time_series->hasTarget(kind))
+                            targets.push_back(time_series->getTargetTable(kind, getContext()));
+            }
+            checkAccessToCopyMaskedDefinition(getContext(), as_database_name, as_table_name, targets);
         };
 
         if (as_create.is_ordinary_view)
