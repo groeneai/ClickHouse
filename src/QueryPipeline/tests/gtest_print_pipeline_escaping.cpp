@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <Processors/IProcessor.h>
+#include <Processors/Port.h>
 #include <QueryPipeline/printPipeline.h>
 
 #include <IO/WriteBufferFromString.h>

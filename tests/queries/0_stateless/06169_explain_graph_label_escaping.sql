@@ -26,6 +26,7 @@ FROM
           SELECT k FROM t_dot_label ORDER BY k = (SELECT any(k) FROM t_dot_label))
 );
 
-SELECT explain FROM (EXPLAIN AST graph = 1 SELECT 'x" URL="javascript:alert(1)" y="\\' AS "a\"b") FORMAT TSVRaw;
+-- On this branch the node ids of `EXPLAIN AST graph = 1` are addresses, so they are masked.
+SELECT replaceRegexpAll(explain, '\\bn[0-9]+', 'n') FROM (EXPLAIN AST graph = 1 SELECT 'x" URL="javascript:alert(1)" y="\\' AS "a\"b") FORMAT TSVRaw;
 
 DROP TABLE t_dot_label;
