@@ -96,12 +96,14 @@ for i in (1, 2):
 PY
 
 # Twice in one process (the second query reuses the cached importer), then a query that must still work.
+# `--ignore-error` does not print the errors, so they are counted in `system.errors`.
 OUTPUT=$(ulimit -s 1024; ${CLICKHOUSE_LOCAL} --ignore-error --query "
 DESC format(Protobuf, '') SETTINGS format_schema = '${SCHEMA_DIR}/deep_${IMPORT_DEPTH}.proto:D${IMPORT_DEPTH}';
 DESC format(Protobuf, '') SETTINGS format_schema = '${SCHEMA_DIR}/deep_${IMPORT_DEPTH}.proto:D${IMPORT_DEPTH}';
 SELECT 'alive';
+SELECT value FROM system.errors WHERE name = 'TOO_DEEP_RECURSION';
 " 2>&1)
-COUNTS="$(grep -c -F 'TOO_DEEP_RECURSION' <<< "$OUTPUT") $(grep -c -x 'alive' <<< "$OUTPUT")"
+COUNTS="$(tail -n 1 <<< "$OUTPUT") $(grep -c -x 'alive' <<< "$OUTPUT")"
 if [ "$COUNTS" = "2 1" ]
 then
     echo "$COUNTS"
