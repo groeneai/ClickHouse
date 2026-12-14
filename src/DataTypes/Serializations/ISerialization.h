@@ -2,7 +2,6 @@
 
 #include <base/defines.h>
 #include <Columns/IColumn_fwd.h>
-#include <DataTypes/DataTypePtr_fwd.h>
 #include <DataTypes/Serializations/SerializationSubstream.h>
 #include <Core/MergeTreeSerializationEnums.h>
 #include <Core/Types.h>
@@ -40,6 +39,7 @@ class ProtobufReader;
 class ProtobufWriter;
 
 class IDataType;
+using DataTypePtr = std::shared_ptr<const IDataType>;
 
 class ISerialization;
 using SerializationPtr = std::shared_ptr<const ISerialization>;
@@ -75,8 +75,7 @@ struct ISerializationSubcolumnCreator
 
     [[nodiscard]] virtual DataTypePtr create(const DataTypePtr & prev) const = 0;
     [[nodiscard]] virtual SerializationPtr create(const SerializationPtr & prev_serialization, const DataTypePtr & prev_type) const = 0;
-    /// `prev_type` is the type of `prev`, before `create(prev_type)` wraps it; may be null.
-    [[nodiscard]] virtual ColumnPtr create(const ColumnPtr & prev, const DataTypePtr & prev_type) const = 0;
+    [[nodiscard]] virtual ColumnPtr create(const ColumnPtr & prev) const = 0;
 
     /// A creator wraps whichever subcolumn was selected beneath it, but `create` receives only that
     /// subcolumn's type, column and serialization, which cannot tell a null map from any other `UInt8`.

@@ -117,8 +117,7 @@ namespace
                     const auto & element = sorted[i];
                     if (element.access_flags)
                     {
-                        /// Keep `ALL` as one element: every version parses it, unlike a list of this version's access types.
-                        const bool all_granted = element.access_flags.contains(AccessFlags::allFlags());
+                        const bool all_granted = sorted.size() == 1 && element.access_flags.contains(AccessFlags::allFlags());
                         if (all_granted)
                         {
                             /// Easy case: one Element is converted to one AccessRightsElement.

@@ -9,7 +9,6 @@
 #include <Common/typeid_cast.h>
 #include <base/demangle.h>
 
-#include <atomic>
 #include <memory>
 #include <optional>
 
@@ -60,7 +59,7 @@ struct SerializationInfoSettings;
   *
   * DataType is totally immutable object. You can always share them.
   */
-class IDataType : private boost::noncopyable
+class IDataType : private boost::noncopyable, public std::enable_shared_from_this<IDataType>
 {
 public:
     IDataType();
@@ -77,7 +76,7 @@ public:
 
     String getPrettyName(size_t indent = 0) const;
 
-    DataTypePtr getPtr() const { return DataTypePtr(this); }
+    DataTypePtr getPtr() const { return shared_from_this(); }
 
     /// Returns the normalized form of the current type, currently handling the
     /// conversion of named tuples to unnamed tuples.
@@ -86,7 +85,7 @@ public:
     /// normalized argument types. E.g, `AggregateFunction(uniq, Tuple(a int, b int))`
     /// should be convertible to `AggregateFunction(uniq, Tuple(int, int))`, as both
     /// have same memory layouts for state representation and the same serialization.
-    virtual DataTypePtr getNormalizedType() const { return getPtr(); }
+    virtual DataTypePtr getNormalizedType() const { return shared_from_this(); }
 
     /// Name of data type family (example: FixedString, Array).
     virtual const char * getFamilyName() const = 0;
@@ -433,13 +432,6 @@ protected:
         const SubstreamData & data,
         size_t initial_array_level,
         bool throw_if_null) const;
-
-private:
-    /// Intrusive reference count of `DataTypePtr`.
-    mutable std::atomic<UInt32> ref_counter{0};
-
-    friend void intrusive_ptr_add_ref(const IDataType * p) noexcept;
-    friend void intrusive_ptr_release(const IDataType * p) noexcept;
 };
 
 
@@ -452,7 +444,7 @@ struct WhichDataType
     constexpr WhichDataType(const IDataType & data_type) : idx(data_type.getTypeId()) {} /// NOLINT
     constexpr WhichDataType(const IDataType * data_type) : idx(data_type->getTypeId()) {} /// NOLINT
 
-    // `shared_ptr::operator->` is not constexpr
+    // shared ptr -> is non-constexpr in gcc
     WhichDataType(const DataTypePtr & data_type) : idx(data_type->getTypeId()) {} /// NOLINT
 
     [[nodiscard]] constexpr bool isUInt8() const { return idx == TypeIndex::UInt8; }
@@ -461,9 +453,8 @@ struct WhichDataType
     [[nodiscard]] constexpr bool isUInt64() const { return idx == TypeIndex::UInt64; }
     [[nodiscard]] constexpr bool isUInt128() const { return idx == TypeIndex::UInt128; }
     [[nodiscard]] constexpr bool isUInt256() const { return idx == TypeIndex::UInt256; }
-    [[nodiscard]] constexpr bool isUInt512() const { return idx == TypeIndex::UInt512; }
     [[nodiscard]] constexpr bool isNativeUInt() const { return isUInt8() || isUInt16() || isUInt32() || isUInt64(); }
-    [[nodiscard]] constexpr bool isUInt() const { return isNativeUInt() || isUInt128() || isUInt256() || isUInt512(); }
+    [[nodiscard]] constexpr bool isUInt() const { return isNativeUInt() || isUInt128() || isUInt256(); }
 
     [[nodiscard]] constexpr bool isInt8() const { return idx == TypeIndex::Int8; }
     [[nodiscard]] constexpr bool isInt16() const { return idx == TypeIndex::Int16; }
@@ -471,9 +462,8 @@ struct WhichDataType
     [[nodiscard]] constexpr bool isInt64() const { return idx == TypeIndex::Int64; }
     [[nodiscard]] constexpr bool isInt128() const { return idx == TypeIndex::Int128; }
     [[nodiscard]] constexpr bool isInt256() const { return idx == TypeIndex::Int256; }
-    [[nodiscard]] constexpr bool isInt512() const { return idx == TypeIndex::Int512; }
     [[nodiscard]] constexpr bool isNativeInt() const { return isInt8() || isInt16() || isInt32() || isInt64(); }
-    [[nodiscard]] constexpr bool isInt() const { return isNativeInt() || isInt128() || isInt256() || isInt512(); }
+    [[nodiscard]] constexpr bool isInt() const { return isNativeInt() || isInt128() || isInt256(); }
 
     [[nodiscard]] constexpr bool isNativeInteger() const { return isNativeInt() || isNativeUInt(); }
     [[nodiscard]] constexpr bool isInteger() const { return isInt() || isUInt(); }
@@ -482,8 +472,7 @@ struct WhichDataType
     [[nodiscard]] constexpr bool isDecimal64() const { return idx == TypeIndex::Decimal64; }
     [[nodiscard]] constexpr bool isDecimal128() const { return idx == TypeIndex::Decimal128; }
     [[nodiscard]] constexpr bool isDecimal256() const { return idx == TypeIndex::Decimal256; }
-    [[nodiscard]] constexpr bool isDecimal512() const { return idx == TypeIndex::Decimal512; }
-    [[nodiscard]] constexpr bool isDecimal() const { return isDecimal32() || isDecimal64() || isDecimal128() || isDecimal256() || isDecimal512(); }
+    [[nodiscard]] constexpr bool isDecimal() const { return isDecimal32() || isDecimal64() || isDecimal128() || isDecimal256(); }
 
     [[nodiscard]] constexpr bool isBFloat16() const { return idx == TypeIndex::BFloat16; }
     [[nodiscard]] constexpr bool isFloat32() const { return idx == TypeIndex::Float32; }
@@ -553,7 +542,6 @@ bool isUInt32(TYPE data_type); \
 bool isUInt64(TYPE data_type);\
 bool isUInt128(TYPE data_type);\
 bool isUInt256(TYPE data_type); \
-bool isUInt512(TYPE data_type); \
 bool isNativeUInt(TYPE data_type); \
 bool isUInt(TYPE data_type); \
 \
@@ -563,7 +551,6 @@ bool isInt32(TYPE data_type); \
 bool isInt64(TYPE data_type); \
 bool isInt128(TYPE data_type); \
 bool isInt256(TYPE data_type); \
-bool isInt512(TYPE data_type); \
 bool isNativeInt(TYPE data_type); \
 bool isInt(TYPE data_type); \
 \
@@ -726,14 +713,12 @@ template <typename T> inline constexpr bool IsDataTypeEnum<DataTypeEnum<T>> = tr
     M(UInt64) \
     M(UInt128) \
     M(UInt256) \
-    M(UInt512) \
     M(Int8) \
     M(Int16) \
     M(Int32) \
     M(Int64) \
     M(Int128) \
     M(Int256) \
-    M(Int512) \
     M(BFloat16) \
     M(Float32) \
     M(Float64)
