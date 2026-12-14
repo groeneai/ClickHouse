@@ -865,8 +865,12 @@ void InterpreterCreateQuery::checkAccessToCopyMaskedDefinition(
     check_no_row_policy(database, table);
     for (const auto & storage : storages_read_through_source)
     {
-        const auto storage_id = resolveStorageProxyLoading(storage)->getStorageID();
+        const auto resolved = resolveStorageProxyLoading(storage);
+        const auto storage_id = resolved->getStorageID();
         check_no_row_policy(storage_id.getDatabaseName(), storage_id.getTableName());
+        if (const auto * alias = resolved->as<StorageAlias>())
+            for (const auto & [target_database, target_table] : alias->getTargetChain())
+                check_no_row_policy(target_database, target_table);
     }
 }
 
