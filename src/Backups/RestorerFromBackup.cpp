@@ -329,10 +329,14 @@ void RestorerFromBackup::checkAccessForObjectsFoundInBackup() const
                 required_access.append_range(StorageFactory::instance().getExportAccess(create));
 
             /// The dictionary is loaded with the global context, so the grants on the files in `user_files` that it reads
-            /// and writes are required here, as for `CREATE`. A source replaced by `Null` reads nothing.
+            /// and writes are required here, as for `CREATE`. A source replaced by `Null` reads nothing. Only a value in the
+            /// query reaches the hosts of `ON CLUSTER`: a host may drop a session value.
             if (restore_settings.create_table != RestoreTableCreationMode::kMustExist)
                 required_access.append_range(InterpreterCreateQuery::getFileAccessOfDictionary(
-                    create, context->getSettingsRef()[Setting::restore_replace_external_dictionary_source_to_null]));
+                    create,
+                    context->getSettingsRef()[Setting::restore_replace_external_dictionary_source_to_null]
+                        && (mode != Mode::CHECK_ACCESS_ONLY
+                            || restore_settings.core_settings.tryGet("restore_replace_external_dictionary_source_to_null") != nullptr)));
 
             if (is_temporary)
             {
