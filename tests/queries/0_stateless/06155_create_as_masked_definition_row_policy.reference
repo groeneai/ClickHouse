@@ -11,6 +11,8 @@ a row policy applies to it
 a row policy applies to it
 -- copy_key:
 a row policy applies to it
+-- copy_alias:
+a row policy applies to it
 -- copy_local:
 MergeTree
 -- copy_no_password:
@@ -31,4 +33,6 @@ TimeSeries
 -- copy_ts_target_after_drop:
 TimeSeries
 -- copy_key_after_drop:
+MergeTree
+-- copy_alias_after_drop:
 MergeTree

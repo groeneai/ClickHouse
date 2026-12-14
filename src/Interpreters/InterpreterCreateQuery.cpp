@@ -1013,8 +1013,12 @@ void InterpreterCreateQuery::checkAccessToCopyMaskedDefinition(
     for (const auto & storage : storages_read_through_source)
     {
         /// By name only: the planner's walk over the underlying storages would execute a table function proxy.
-        const auto storage_id = resolveStorageProxyLoading(storage)->getStorageID();
+        const auto resolved = resolveStorageProxyLoading(storage);
+        const auto storage_id = resolved->getStorageID();
         check_no_row_policy(storage_id.getDatabaseName(), storage_id.getTableName());
+        if (const auto * alias = resolved->as<StorageAlias>())
+            for (const auto & [target_database, target_table] : alias->getTargetChain())
+                check_no_row_policy(target_database, target_table);
     }
 }
 
