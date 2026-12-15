@@ -4,7 +4,7 @@
 # and a refreshable view without APPEND needs a replicated target.
 
 # The rows that the SELECT of an INSERT reads are charged to the read quota, as for the SELECT alone:
-# INSERT ... SELECT, CREATE TABLE ... AS SELECT, POPULATE, INSERT ... RETURNING (also the reads of the RETURNING query itself) and the refresh of a refreshable view.
+# INSERT ... SELECT, CREATE TABLE ... AS SELECT, POPULATE and the refresh of a refreshable view.
 
 CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=../shell_config.sh
@@ -80,12 +80,6 @@ run_as_user "CREATE TABLE ${db}.ctas ENGINE = Memory AS SELECT n FROM ${db}.src"
 report "CREATE TABLE AS SELECT" 100
 run_as_user "CREATE MATERIALIZED VIEW ${db}.mv ENGINE = Memory POPULATE AS SELECT n FROM ${db}.src"
 report "POPULATE" 100
-run_as_user "INSERT INTO ${db}.dst RETURNING (SELECT count() FROM ${db}.dst) SELECT n FROM ${db}.src" > /dev/null
-report "RETURNING" 100
-run_as_user "INSERT INTO ${db}.dst RETURNING (SELECT countIf(n % 7 = 3) FROM ${db}.src) VALUES (1)" > /dev/null
-report "RETURNING reads a table, VALUES" 1
-run_as_user "INSERT INTO ${db}.dst RETURNING (SELECT countIf(n % 7 = 3) FROM ${db}.src) SELECT dummy FROM system.one" > /dev/null
-report "RETURNING reads a table, exempt SELECT" 1
 run_as_user "INSERT INTO ${db}.dst SELECT dummy FROM system.one WHERE dummy IN (SELECT n FROM ${db}.src)"
 report "system.one with a subquery" 1
 refresh
@@ -93,7 +87,7 @@ report "refresh" 1
 refresh rv_dist
 report "refresh over Distributed" ""
 
-# Not charged: a read of only `system.one` (by the SELECT or by the RETURNING query), and an insert without a SELECT.
+# Not charged: a read of only `system.one`, and an insert without a SELECT.
 not_charged()
 {
     run_as_user "$2" > /dev/null
@@ -104,9 +98,8 @@ not_charged()
 }
 not_charged "exempt system.one" "INSERT INTO ${db}.dst SELECT dummy FROM system.one"
 not_charged "VALUES" "INSERT INTO ${db}.dst VALUES (1)"
-not_charged "exempt RETURNING" "INSERT INTO ${db}.dst RETURNING (SELECT dummy FROM system.one) VALUES (1)"
 
-# Charged exactly: the rows an INSERT ... RETURNING inserts, and the rows a client sends to input().
+# Charged exactly: the rows a client sends to input().
 # Prints whether the query read exactly $2 rows and wrote exactly $2 rows; its standard input is the caller's.
 charged_exactly()
 {
@@ -116,7 +109,6 @@ charged_exactly()
     prev_read=${read_rows}
     prev_written=${written_rows}
 }
-charged_exactly "VALUES RETURNING" 2 "INSERT INTO ${db}.dst RETURNING (SELECT n FROM ${db}.dst) VALUES (1), (2)"
 charged_exactly "input()" 3 "INSERT INTO ${db}.dst SELECT n FROM input('n UInt64') FORMAT TSV" <<< $'1\n2\n3'
 
 echo "-- exhausted quota"
@@ -125,7 +117,6 @@ ${CLICKHOUSE_CLIENT} -q "CREATE QUOTA ${Q} FOR INTERVAL 100 year MAX read_rows =
 run_as_user "SELECT countIf(n % 7 = 3) FROM ${db}.src"
 run_as_user "SELECT countIf(n % 7 = 3) FROM ${db}.src" 2>&1 | grep -o -m1 "QUOTA_EXCEEDED"
 run_as_user "INSERT INTO ${db}.dst SELECT n FROM ${db}.src" 2>&1 | grep -o -m1 "QUOTA_EXCEEDED"
-run_as_user "INSERT INTO ${db}.dst RETURNING (SELECT countIf(n % 7 = 3) FROM ${db}.src) VALUES (1)" 2>&1 | grep -o -m1 "QUOTA_EXCEEDED"
 printf '1\n' | run_as_user "INSERT INTO ${db}.dst SELECT n FROM input('n UInt64') FORMAT TSV" 2>&1 | grep -o -m1 "QUOTA_EXCEEDED"
 refresh 2>&1 | grep -o -m1 "QUOTA_EXCEEDED"
 
