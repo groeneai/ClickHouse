@@ -1228,8 +1228,7 @@ public:
 
         if (check_temporal_probe_exactness && columns_of_key_columns.size() == 1)
         {
-            /// The lookup casts the probe like this, which can drop the time of day or the
-            /// fraction. A hit matches only a probe that the cast value converts back to.
+            /// The lookup's cast to the key type can drop the time of day or a fraction: keep only hits that round-trip.
             const auto probe = recursiveRemoveLowCardinality(left_arg.column->convertToFullIfWrapped());
             const auto probe_type = removeLowCardinality(left_arg.type);
             const auto key_type = removeNullable(removeLowCardinality(set_types[0]));

@@ -1450,10 +1450,8 @@ static bool needsCalendarDateInCast(const DataTypePtr & source_type, const DataT
     return (isDate(target) || isDate32(target)) && (isDateTime(source) || isDateTime64(source));
 }
 
-/// A date on the left of IN matches the timestamps of its calendar day. If the right side is a subquery
-/// or a table (other than a `StorageSet`, which is a ready set) of one such timestamp column, replace it by
-/// `SELECT toDate32(<column>) FROM (<right side>)`. `toDate32` holds the day of every `DateTime64`, so the
-/// rows and NULLs of the source stay as they are.
+/// A date on the left of IN matches every timestamp of its day, so the set is keyed by `toDate32`,
+/// whose range holds the day of every `DateTime64` (no source row becomes NULL).
 static void keyCalendarSetOnRightOfInByDay(
     QueryTreeNodePtr & in_second_argument,
     const QueryTreeNodePtr & in_first_argument,
