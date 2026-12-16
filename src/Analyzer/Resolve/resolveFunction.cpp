@@ -60,6 +60,7 @@
 #include <Functions/grouping.h>
 #include <Storages/StorageJoin.h>
 #include <Storages/StorageProxy.h>
+#include <Storages/StorageSet.h>
 
 #include <Functions/UserDefined/UserDefinedExecutableFunctionFactory.h>
 #include <Functions/UserDefined/UserDefinedSQLFunctionFactory.h>
@@ -1447,6 +1448,55 @@ static bool needsCalendarDateInCast(const DataTypePtr & source_type, const DataT
     const auto source = removeNullable(removeLowCardinality(source_type));
     const auto target = removeNullable(removeLowCardinality(target_type));
     return (isDate(target) || isDate32(target)) && (isDateTime(source) || isDateTime64(source));
+}
+
+/// A date on the left of IN matches the timestamps of its calendar day. If the right side is a subquery
+/// or a table (other than a `StorageSet`, which is a ready set) of one such timestamp column, replace it by
+/// `SELECT toDate32(<column>) FROM (<right side>)`. `toDate32` holds the day of every `DateTime64`, so the
+/// rows and NULLs of the source stay as they are.
+static void keyCalendarSetOnRightOfInByDay(
+    QueryTreeNodePtr & in_second_argument,
+    const QueryTreeNodePtr & in_first_argument,
+    const ContextPtr & context)
+{
+    if (in_first_argument->getNodeType() == QueryTreeNodeType::LAMBDA || !in_first_argument->getResultType())
+        return;
+
+    NamesAndTypes columns;
+    if (const auto * query_node = in_second_argument->as<QueryNode>())
+        columns = query_node->getProjectionColumns();
+    else if (const auto * union_node = in_second_argument->as<UnionNode>())
+        columns = union_node->computeProjectionColumns();
+    else if (const auto * table_node = in_second_argument->as<TableNode>())
+    {
+        if (castStorage<StorageSet>(table_node->getStorage(), DeferredTable::Load) || !table_node->getStorageSnapshot())
+            return;
+        auto table_columns = table_node->getStorageSnapshot()->getColumns(GetColumnsOptions(GetColumnsOptions::Ordinary));
+        columns = NamesAndTypes(table_columns.begin(), table_columns.end());
+    }
+
+    if (columns.size() != 1 || !needsCalendarDateInCast(columns.front().type, in_first_argument->getResultType()))
+        return;
+
+    auto column_node = std::make_shared<ColumnNode>(columns.front(), static_pointer_cast<ITableExpressionNode>(in_second_argument));
+
+    auto to_day_function = std::make_shared<FunctionNode>("toDate32");
+    to_day_function->getArguments().getNodes().push_back(std::move(column_node));
+    resolveOrdinaryFunctionNodeByName(*to_day_function, "toDate32", context);
+
+    auto day_type = to_day_function->getResultType();
+    auto day_name = "toDate32(" + columns.front().name + ")";
+
+    auto projection_list = std::make_shared<ListNode>();
+    projection_list->getNodes().push_back(std::move(to_day_function));
+
+    auto subquery = std::make_shared<QueryNode>(Context::createCopy(context));
+    subquery->setIsSubquery(true);
+    subquery->getProjectionNode() = std::move(projection_list);
+    subquery->getJoinTreeNode() = std::move(in_second_argument);
+    subquery->resolveProjectionColumns(NamesAndTypes{{day_name, day_type}});
+
+    in_second_argument = std::move(subquery);
 }
 
 static bool hasNestedCalendarDateInComparison(const DataTypePtr & left_type, const DataTypePtr & right_type)
@@ -4531,6 +4581,9 @@ ProjectionNames QueryAnalyzer::resolveFunction(QueryTreeNodePtr & node, Identifi
                 }
             }
         }
+
+        if (use_null_as_unknown_for_in)
+            keyCalendarSetOnRightOfInByDay(in_second_argument, in_first_argument, scope.context);
 
         validateInColumnsCountMatch(in_first_argument, in_second_argument);
     }

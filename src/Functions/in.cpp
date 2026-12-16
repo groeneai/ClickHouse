@@ -1074,6 +1074,7 @@ public:
         ColumnsWithTypeAndName columns_of_key_columns;
         auto set_types = set->getDataTypes();
         bool check_numeric_probe_exactness = false;
+        bool check_temporal_probe_exactness = false;
 
         if (in_null_as_unknown && set_types.size() == 1
             && (set_types[0]->onlyNull() || set->hasOnlyNull())
@@ -1089,10 +1090,14 @@ public:
             const auto key_type = removeNullable(removeLowCardinality(set_types[0]));
             check_numeric_probe_exactness = isNumber(left_type) && isNumber(key_type)
                 && !left_type->equals(*key_type);
+            /// A date matches every timestamp of its day, which a set of timestamps cannot look up.
+            check_temporal_probe_exactness = isDateOrDate32OrDateTimeOrDateTime64(left_type)
+                && isDateOrDate32OrDateTimeOrDateTime64(key_type) && !left_type->equals(*key_type)
+                && !(isDateOrDate32(left_type) && isDateTimeOrDateTime64(key_type));
             /// A set containing only `NULL` has no key whose type-sensitive hash
             /// could miss a match. Leave it to the ordinary unknown-result handling.
             const bool only_null_key = set_types[0]->onlyNull() || set->hasOnlyNull();
-            if ((hasUnverifiedPreparedKeyComparison(left_type, key_type)
+            if (((hasUnverifiedPreparedKeyComparison(left_type, key_type) && !check_temporal_probe_exactness)
                     || hasCompoundCarrierForIn(left_type, key_type)) && !only_null_key)
                 throw Exception(
                     ErrorCodes::NOT_IMPLEMENTED,
@@ -1218,6 +1223,26 @@ public:
                     exact_data[row] = restored && accurateEquals((*probe)[0], (*restored)[0]);
                 }
             }
+            res = std::move(exact_matches);
+        }
+
+        if (check_temporal_probe_exactness && columns_of_key_columns.size() == 1)
+        {
+            /// The lookup casts the probe like this, which can drop the time of day or the
+            /// fraction. A hit matches only a probe that the cast value converts back to.
+            const auto probe = recursiveRemoveLowCardinality(left_arg.column->convertToFullIfWrapped());
+            const auto probe_type = removeLowCardinality(left_arg.type);
+            const auto key_type = removeNullable(removeLowCardinality(set_types[0]));
+            const auto as_key = castColumnAccurateOrNull({probe, probe_type, left_arg.name}, key_type);
+            const auto restored = castColumnAccurateOrNull({as_key, makeNullable(key_type), left_arg.name}, removeNullable(probe_type));
+            const auto & restored_nullable = assert_cast<const ColumnNullable &>(*restored);
+            const IColumn & probe_values = probe->isNullable()
+                ? assert_cast<const ColumnNullable &>(*probe).getNestedColumn() : *probe;
+            auto exact_matches = ColumnUInt8::create(res->size());
+            auto & exact_data = exact_matches->getData();
+            for (size_t row = 0; row < res->size(); ++row)
+                exact_data[row] = res->getBool(row) && !probe->isNullAt(row) && !restored_nullable.isNullAt(row)
+                    && restored_nullable.getNestedColumn().compareAt(row, row, probe_values, 1) == 0;
             res = std::move(exact_matches);
         }
 
