@@ -254,9 +254,16 @@ void addRequiredSelectForSamplingKey(
     }
 
     std::ranges::sort(columns);
-    required_access.emplace_back(
-        AccessType::SELECT, database, table,
-        metadata->getColumns().getColumnNamesForSelectAccessCheck(columns, context, StorageID(database, table)));
+    /// A subcolumn is checked as its column.
+    Names columns_in_storage;
+    NameSet seen;
+    for (const auto & name : columns)
+    {
+        auto name_in_storage = metadata->getColumns().tryGetColumnOrSubcolumn(GetColumnsOptions::AllPhysical, name)->getNameInStorage();
+        if (seen.insert(name_in_storage).second)
+            columns_in_storage.push_back(std::move(name_in_storage));
+    }
+    required_access.emplace_back(AccessType::SELECT, database, table, columns_in_storage);
 }
 
 void normalizeLegacyToTimeInAlterMetadataDefinitions(ASTAlterQuery & alter)
