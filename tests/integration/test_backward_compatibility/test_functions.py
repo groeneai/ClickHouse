@@ -94,14 +94,6 @@ def test_aggregate_states(start_cluster):
     def check_aggregate(aggregate_function):
         logging.info("Checking %s", aggregate_function)
 
-        # estimateCompressionRatio's state encodes the size of the argument compressed with the
-        # server's default codec. That default changed (LZ4 -> ZSTD(3)), so the state (and the
-        # final ratio) legitimately differs between the old and new server; the comparison is not
-        # meaningful across the codec-default change.
-        if aggregate_function == "estimateCompressionRatio":
-            logging.info("Skipping %s (state depends on the server default codec)", aggregate_function)
-            return "skipped"
-
         try:
             backward_state = get_aggregate_state_hex(backward, aggregate_function)
         except QueryRuntimeException as e:
@@ -114,7 +106,10 @@ def test_aggregate_states(start_cluster):
 
         upstream_state = get_aggregate_state_hex(upstream, aggregate_function)
         if upstream_state != backward_state:
-            allowed_changes_if_result_is_the_same = ["anyHeavy"]
+            # `uniqTheta`: since datasketches-cpp 5.3.0 a single-item compact theta sketch has the
+            # IS_SINGLE_ITEM flag set in its header (flags byte 0x1a -> 0x3a). Old and new servers
+            # read both encodings, so compare the finalized values across versions instead.
+            allowed_changes_if_result_is_the_same = ["anyHeavy", "uniqTheta"]
 
             if aggregate_function in allowed_changes_if_result_is_the_same:
                 backward_final_from_upstream = get_final_value_unhex(

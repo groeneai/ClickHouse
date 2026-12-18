@@ -66,6 +66,7 @@ namespace Setting
 {
     extern const SettingsUInt64 readonly;
     extern const SettingsBool resumable_backup_from_snapshot;
+    extern const SettingsBool s3_disable_checksum;
 }
 
 namespace ServerSetting
@@ -76,8 +77,6 @@ namespace ServerSetting
 namespace FailPoints
 {
     extern const char backup_pause_on_start[];
-    extern const char backups_pause_before_publishing_progress[];
-    extern const char restore_pause_before_publishing_final_progress[];
     extern const char restore_pause_on_start[];
 }
 
@@ -429,6 +428,9 @@ struct BackupsWorker::BackupStarter
         backup_settings = BackupSettings::fromBackupQuery(*backup_query);
         backup_context->makeQueryContext();
 
+        /// `BACKUP ... ASYNC` works after the request has ended.
+        backup_context->resetClientRequestCallbacks();
+
         /// `makeQueryContext` above resets `backup_context` to a fresh, empty `QueryPrivilegesInfo`. Sharing
         /// the originating one accounts privileges checked on copies of `backup_context` to the BACKUP query,
         /// so they reach the `used_privileges`/`missing_privileges` columns of `system.query_log`.
@@ -476,6 +478,23 @@ struct BackupsWorker::BackupStarter
         auto process_list_element = backup_context->getProcessListElement();
         if (process_list_element)
             process_list_element_holder = process_list_element->getProcessListEntry();
+
+        // If user has customized backup bandwidth with S3 checksum enabled,
+        // warn for the effective bandwidth mismatch with user's setup
+        if (!query_context->getSettingsRef()[Setting::s3_disable_checksum]
+            && backup_info.backup_engine_name == "S3"
+            && query_context->getBackupsThrottler())
+        {
+            UInt64 queryMaxSpeed = query_context->getBackupsThrottler()->getMaxSpeed();
+            // Note: With S3 checksum enabled, each file is read twice — once for checksum, once for upload.
+            // This effectively halves the usable bandwidth relative to max_backup_bandwidth.
+            LOG_WARNING(
+                log,
+                "S3 checksum is enabled (s3_disable_checksum = 0): each file will be read twice — once for checksum and once for upload. "
+                "This effectively reduces the usable bandwidth to about half of max_backup_bandwidth (currently: {}). "
+                "To mitigate this, either disable checksum (SET s3_disable_checksum = 1) or increase max_backup_bandwidth.",
+                formatReadableSizeWithBinarySuffix(static_cast<double>(queryMaxSpeed), 0));
+        }
     }
 
     std::pair<bool, BackupStatus> addInfo()
@@ -945,6 +964,9 @@ struct BackupsWorker::RestoreStarter
         restore_settings = RestoreSettings::fromRestoreQuery(*restore_query);
         restore_context->makeQueryContext();
 
+        /// `RESTORE ... ASYNC` works after the request has ended.
+        restore_context->resetClientRequestCallbacks();
+
         /// `makeQueryContext` above reset `restore_context` to a fresh, empty `QueryPrivilegesInfo`. Account the
         /// privileges checked while restoring (in `RestorerFromBackup::checkAccessForObjectsFoundInBackup` and
         /// when creating databases/tables from the backup, all of which run on copies of `restore_context`) to the
@@ -1215,12 +1237,6 @@ void BackupsWorker::doRestore(
         RestorerFromBackup restorer{restore_query->elements, restore_settings, restore_coordination,
                                     backup, context, getThreadPool(ThreadPoolId::RESTORE), after_task_callback};
         restorer.run(RestorerFromBackup::RESTORE);
-
-        /// NOTE: the callback above runs inside each restore task, so every value it publishes is a
-        /// mid-flight snapshot. All the tasks have joined by now, so this publish is the authoritative one.
-        FailPointInjection::pauseFailPoint(FailPoints::restore_pause_before_publishing_final_progress);
-        setNumFilesAndSize(restore_id, backup->getNumFiles(), backup->getTotalSize(), backup->getNumEntries(),
-                           backup->getUncompressedSize(), backup->getCompressedSize(), backup->getNumReadFiles(), backup->getNumReadBytes());
     }
 }
 
@@ -1433,10 +1449,6 @@ void BackupsWorker::setNumFilesAndSize(const OperationID & id, size_t num_files,
                                        UInt64 uncompressed_size, UInt64 compressed_size, size_t num_read_files, UInt64 num_read_bytes)
 
 {
-    /// The caller has already snapshotted the counters into the arguments, so a test can hold a
-    /// publisher here and let a later one publish first.
-    FailPointInjection::pauseFailPoint(FailPoints::backups_pause_before_publishing_progress);
-
     /// Current operation's info entry is updated here. The backup_log table is updated on its basis within a subsequent setStatus() call.
     std::lock_guard lock{infos_mutex};
     auto it = infos.find(id);
@@ -1449,10 +1461,8 @@ void BackupsWorker::setNumFilesAndSize(const OperationID & id, size_t num_files,
     info.num_entries = num_entries;
     info.uncompressed_size = uncompressed_size;
     info.compressed_size = compressed_size;
-    /// A restore publishes these from inside each of its concurrent tasks, and a task's value is
-    /// snapshotted before this call, so a later call can carry an older count. They never decrease.
-    info.num_read_files = std::max(info.num_read_files, num_read_files);
-    info.num_read_bytes = std::max(info.num_read_bytes, num_read_bytes);
+    info.num_read_files = num_read_files;
+    info.num_read_bytes = num_read_bytes;
 }
 
 

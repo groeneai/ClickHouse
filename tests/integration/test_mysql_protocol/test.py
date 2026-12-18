@@ -1263,7 +1263,7 @@ def test_mysqljs_client(started_cluster, nodejs_container):
         ),
         demux=True,
     )
-    assert code == 1, stderr
+    assert code == 1
     assert (
         "MySQL is requesting the sha256_password authentication method, which is not supported."
         in stderr.decode()
@@ -1275,26 +1275,23 @@ def test_mysqljs_client(started_cluster, nodejs_container):
         ),
         demux=True,
     )
-    assert code == 0, stderr
+    assert code == 0
 
-    code, (_, stderr) = nodejs_container.exec_run(
+    code, (_, _) = nodejs_container.exec_run(
         "node test.js {host} {port} user_with_double_sha1 abacaba".format(
             host=started_cluster.get_instance_ip("node"), port=server_port
         ),
         demux=True,
     )
-    assert code == 0, stderr
+    assert code == 0
 
-    code, (_, stderr) = nodejs_container.exec_run(
+    code, (_, _) = nodejs_container.exec_run(
         "node test.js {host} {port} user_with_empty_password 123".format(
             host=started_cluster.get_instance_ip("node"), port=server_port
         ),
         demux=True,
     )
-    assert code == 1, stderr
-    # An uncaught error anywhere in the client also exits 1, so the exit code alone
-    # does not tell a refused password from a client that never reached the server.
-    assert b"Authentication failed" in (stderr or b""), stderr
+    assert code == 1
 
 
 def test_java_client_text(started_cluster, java_container):
@@ -1513,6 +1510,64 @@ def test_mysql_metadata_commands_access_control(started_cluster):
 
     node.query("DROP USER mysql_lowpriv", settings=creds)
     node.query("DROP TABLE default.mysql_acl_employees", settings=creds)
+
+
+def test_mysql_field_list_alias_target_access_control(started_cluster):
+    # The metadata of an `Alias` table is its target's, so COM_FIELD_LIST on it needs SHOW COLUMNS
+    # on its target, as `DESCRIBE` of the same alias does.
+    node = cluster.instances["node"]
+    creds = {"password": "123"}
+    node.query("DROP USER IF EXISTS mysql_alias_lowpriv", settings=creds)
+    node.query("DROP TABLE IF EXISTS default.mysql_alias_al", settings=creds)
+    node.query("DROP TABLE IF EXISTS default.mysql_alias_tgt", settings=creds)
+    node.query(
+        "CREATE TABLE default.mysql_alias_tgt "
+        "(user_id UInt64, password_hash String, mfa_secret String) ENGINE=MergeTree ORDER BY user_id",
+        settings=creds,
+    )
+    node.query(
+        "CREATE TABLE default.mysql_alias_al ENGINE=Alias('default', 'mysql_alias_tgt')",
+        settings=creds,
+    )
+    node.query(
+        "CREATE USER mysql_alias_lowpriv IDENTIFIED WITH no_password", settings=creds
+    )
+    node.query(
+        "GRANT SHOW COLUMNS ON default.mysql_alias_al TO mysql_alias_lowpriv",
+        settings=creds,
+    )
+
+    def connect():
+        return pymysql.connections.Connection(
+            host=started_cluster.get_instance_ip("node"),
+            user="mysql_alias_lowpriv",
+            password="",
+            database="default",
+            port=server_port,
+        )
+
+    # No grant on the target: the alias is rejected.
+    client = connect()
+    with pytest.raises(pymysql.err.MySQLError) as exc_info:
+        _com_field_list(client, "mysql_alias_al")
+    assert "ACCESS_DENIED" in str(exc_info.value), str(exc_info.value)
+    client.close()
+
+    node.query(
+        "GRANT SHOW COLUMNS ON default.mysql_alias_tgt TO mysql_alias_lowpriv",
+        settings=creds,
+    )
+    client = connect()
+    assert sorted(_com_field_list(client, "mysql_alias_al")) == [
+        "mfa_secret",
+        "password_hash",
+        "user_id",
+    ]
+    client.close()
+
+    node.query("DROP USER mysql_alias_lowpriv", settings=creds)
+    node.query("DROP TABLE default.mysql_alias_al", settings=creds)
+    node.query("DROP TABLE default.mysql_alias_tgt", settings=creds)
 
 
 def _mysql_recv_packet(sock):

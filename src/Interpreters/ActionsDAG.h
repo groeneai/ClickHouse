@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -167,7 +168,13 @@ public:
     /// max_type_complexity guards binary type decoding (0 == unlimited). Callers pass the effective
     /// input_format_binary_max_type_complexity for client-reachable QueryPlan packets, or leave it at the
     /// default 0 for trusted internal metadata (e.g. data-lake schema transforms).
-    static ActionsDAG deserialize(ReadBuffer & in, DeserializedSetsRegistry & registry, const ContextPtr & context, size_t max_type_complexity = 0);
+    /// `nesting_depth` is the depth of lambda captures, it is used internally to limit the recursion.
+    static ActionsDAG deserialize(
+        ReadBuffer & in,
+        DeserializedSetsRegistry & registry,
+        const ContextPtr & context,
+        size_t max_type_complexity = 0,
+        size_t nesting_depth = 0);
 
     static Node createAlias(const Node & child, std::string alias);
 
@@ -195,14 +202,6 @@ public:
         NodeRawConstPtrs children,
         std::string result_name);
     const Node & addCast(const Node & node_to_cast, const DataTypePtr & cast_type, std::string result_name, ContextPtr context);
-    /// Convert a node used as a condition to `result_type` keeping its truth value, e.g. 256 and 0.5
-    /// stay true where a bare cast to `UInt8` would make them false. `context` is only needed to turn
-    /// a NULL into false, which happens when `result_type` cannot hold a NULL.
-    const Node & addBooleanCondition(const Node & node, const DataTypePtr & result_type, ContextPtr context);
-    /// Same as `addCast`, but the values that cannot be represented in the destination type exactly
-    /// are converted to NULL instead of being wrapped around, saturated or leading to an exception.
-    /// The result type is always Nullable, so `cast_type` must be allowed inside Nullable.
-    const Node & addAccurateCastOrNull(const Node & node_to_cast, const DataTypePtr & cast_type, std::string result_name, ContextPtr context);
     const Node & addPlaceholder(std::string name, DataTypePtr type);
 
     /// Find first column by name in output nodes. This search is linear.
@@ -309,8 +308,10 @@ public:
     bool trivial() const noexcept; /// If actions has no functions or array join.
     void assertDeterministic() const; /// Throw if not isDeterministic.
     bool hasNonDeterministic() const;
-    /// A computed node reuses an input's name (`CAST(x, ...) AS x`). Names then can't identify carriers.
-    bool hasInputNameShadowedByComputedNode() const;
+    /// A lambda keeps its body in an inner DAG that neither `getNodes()` nor a walk over `Node::children`
+    /// reaches, while the node holding it reports the `IFunctionBase` determinism defaults whatever the body
+    /// does. True when a body hidden below `node`, at any lambda depth, has a function `is_unsafe` accepts.
+    static bool hasUnsafeHiddenLambdaBody(const Node & node, const std::function<bool(const IFunctionBase &)> & is_unsafe);
 
 #if USE_EMBEDDED_COMPILER
     void compileExpressions(size_t min_count_to_compile_expression, const std::unordered_set<const Node *> & lazy_executed_nodes = {});
@@ -332,7 +333,9 @@ public:
     void substituteInputForConsumersOnly(const std::string & input_name, const ColumnWithTypeAndName & replacement);
 
     /// Clone the DAG, retaining only the subgraph computable from the specified available input columns.
-    /// Special handling for logical AND: non-computable children are replaced with constant true.
+    /// The result only ever widens the filter: a non-computable child of a logical AND is replaced with
+    /// constant true where that AND is read with positive polarity, and a filter that cannot be expressed
+    /// at all becomes constant true.
     /// Useful for evaluating boolean filters in projection indices when some input columns are missing.
     ActionsDAG restrictFilterDAGToInputs(const ActionsDAG::Node * filter_node, const NameSet & available_inputs) const;
 
@@ -457,12 +460,6 @@ public:
     /// Splits actions into two parts. Returned first half may be swapped with ARRAY JOIN.
     SplitResult splitActionsBeforeArrayJoin(const Names & array_joined_columns) const;
 
-    struct SplitArrayJoinResult;
-
-    /// Extract one `arrayJoin` function so it can become an ArrayJoinStep between `before` and `after`.
-    /// Picks an ARRAY_JOIN node whose argument does not itself contain an array join; returns nullopt if none.
-    std::optional<SplitArrayJoinResult> extractFirstArrayJoin() const;
-
     /// Splits actions into two parts. First part has minimal size sufficient for calculation of
     /// column_name and additional_split_nodes. Outputs of initial actions must contain column_name.
     SplitResult splitActionsForFilter(
@@ -523,6 +520,12 @@ public:
       * to left and right streams.
       * @param equivalent_left_stream_column_to_right_stream_column - equivalent left stream column name to right stream column map.
       * @param equivalent_right_stream_column_to_left_stream_column - equivalent right stream column name to left stream column map.
+      * @param cross_type_equivalent_columns - the equivalent columns whose replacement is a cast of the opposite side's
+      * key rather than a rename of an equal-typed column.
+      * @param equivalent_expression_nodes - a JOIN key can be an expression that this DAG computes again, so no input
+      * has its name. The map key is a node of this DAG that computes such a JOIN key. The map value is the name
+      * that the JOIN key has in the two maps above, which go by name.
+      * @param filter_is_always_false - no row passes the filter, and a side whose emptiness empties the join output receives it.
       */
     ActionsForJOINFilterPushDown splitActionsForJOINFilterPushDown(
         const std::string & filter_name,
@@ -533,7 +536,10 @@ public:
         const Block & right_stream_header,
         const Names & equivalent_columns_to_push_down,
         const std::unordered_map<std::string, ColumnWithTypeAndName> & equivalent_left_stream_column_to_right_stream_column,
-        const std::unordered_map<std::string, ColumnWithTypeAndName> & equivalent_right_stream_column_to_left_stream_column);
+        const std::unordered_map<std::string, ColumnWithTypeAndName> & equivalent_right_stream_column_to_left_stream_column,
+        const NameSet & cross_type_equivalent_columns,
+        const UnorderedMapWithMemoryTracking<const Node *, String> & equivalent_expression_nodes,
+        bool filter_is_always_false);
 
     /** Build filter dag from multiple filter dags.
       *
@@ -577,11 +583,24 @@ public:
      *   - dag: the new actions
      *   - filter_pos: position of filter column in outputs
      *   - remove_filter: whether the filter column should be removed from original DAG after evaluation
+     *
+     * If cloned_nodes_mapping is given, it is filled with a map from every node of the conjunction to its copy in the new actions.
      */
-    static std::optional<ActionsForFilterPushDown> createActionsForConjunction(NodeRawConstPtrs conjunction, const ColumnsWithTypeAndName & all_inputs);
+    static std::optional<ActionsForFilterPushDown> createActionsForConjunction(
+        NodeRawConstPtrs conjunction,
+        const ColumnsWithTypeAndName & all_inputs,
+        std::unordered_map<const Node *, const Node *> * cloned_nodes_mapping = nullptr);
 
 private:
     NodeRawConstPtrs getParents(const Node * target) const;
+
+    /// See `restrictFilterDAGToInputs`; `walk_or` also weakens an `AND` under an `OR`, and `substitutes` receives
+    /// the constants that replace a conjunct.
+    ActionsDAG restrictFilterDAGToInputsImpl(
+        const Node * filter_node,
+        const NameSet & available_inputs,
+        bool walk_or,
+        std::unordered_set<const Node *> * substitutes = nullptr) const;
 
     Node & addNode(Node node);
 
@@ -605,13 +624,6 @@ struct ActionsDAG::SplitResult
     ActionsDAG first;
     ActionsDAG second;
     std::unordered_map<const Node *, const Node *> split_nodes_mapping;
-};
-
-struct ActionsDAG::SplitArrayJoinResult
-{
-    ActionsDAG before;                 /// computes the array argument under array_join_column_name, passes columns through
-    ActionsDAG after;                  /// consumes array_join_column_name (element type) as input, produces the original outputs
-    std::string array_join_column_name;
 };
 
 struct ActionsDAG::ActionsForFilterPushDown

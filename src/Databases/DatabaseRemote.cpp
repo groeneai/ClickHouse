@@ -20,6 +20,7 @@
 #include <Parsers/ASTLiteral.h>
 #include <QueryPipeline/RemoteQueryExecutor.h>
 #include <Storages/StorageDistributed.h>
+#include <Storages/Distributed/parseRemoteFunctionArguments.h>
 #include <Storages/NamedCollectionsHelpers.h>
 #include <Storages/getStructureOfRemoteTable.h>
 #include <Common/NetException.h>
@@ -591,6 +592,7 @@ StoragePtr DatabaseRemote::fetchTable(const String & table_name, ContextPtr loca
         /* relative_data_path_ = */ String{},
         local_context->getDistributedSettings(),
         LoadingStrictnessLevel::ATTACH,
+        /* is_fresh_definition = */ false,
         table_cluster,
         /* remote_table_function_ptr_ = */ nullptr,
         /* is_remote_function_ = */ true,
@@ -823,12 +825,11 @@ ASTPtr DatabaseRemote::getCreateTableQueryImpl(const String & table_name, Contex
                 /// replayed. Emit the positional form instead, carrying the stored credentials
                 /// explicitly; the password is masked by the usual secret hiding of
                 /// `SHOW CREATE TABLE`, exactly as in a positional definition.
-                engine_arguments = {
-                    make_intrusive<ASTLiteral>(effective_addresses),
-                    make_intrusive<ASTLiteral>(remote_database),
-                    make_intrusive<ASTLiteral>(table_name),
-                    make_intrusive<ASTLiteral>(username),
-                    make_intrusive<ASTLiteral>(password)};
+                auto remote_table_arguments = formatRemoteTableArguments(remote_database, table_name);
+                engine_arguments = {make_intrusive<ASTLiteral>(effective_addresses)};
+                engine_arguments.insert(engine_arguments.end(), remote_table_arguments.begin(), remote_table_arguments.end());
+                engine_arguments.push_back(make_intrusive<ASTLiteral>(username));
+                engine_arguments.push_back(make_intrusive<ASTLiteral>(String(password)));
                 if (has_implicit_sharding_key)
                     engine_arguments.push_back(makeASTFunction("rand"));
             }
@@ -844,10 +845,13 @@ ASTPtr DatabaseRemote::getCreateTableQueryImpl(const String & table_name, Contex
         }
         else
         {
-            /// Positional arguments: `addresses, remote_db[, user[, password]]` -> insert the table name at index 2.
+            /// Positional arguments: `addresses, remote_db[, user[, password]]` -> replace `remote_db` with the remote
+            /// table, which is `remote_db, table`, or one `` `remote_db`.`table` `` argument for a database name with a dot.
             if (!effective_addresses.empty())
                 engine_arguments[0] = make_intrusive<ASTLiteral>(effective_addresses);
-            engine_arguments.insert(engine_arguments.begin() + 2, make_intrusive<ASTLiteral>(table_name));
+            auto remote_table_arguments = formatRemoteTableArguments(remote_database, table_name);
+            engine_arguments.erase(engine_arguments.begin() + 1);
+            engine_arguments.insert(engine_arguments.begin() + 1, remote_table_arguments.begin(), remote_table_arguments.end());
             if (has_implicit_sharding_key)
                 engine_arguments.push_back(makeASTFunction("rand"));
         }
@@ -1041,7 +1045,7 @@ void registerDatabaseRemote(DatabaseFactory & factory)
         String username = "default";
         String password;
 
-        if (auto named_collection = tryGetNamedCollectionWithOverrides(engine_args, args.context))
+        if (auto named_collection = tryGetNamedCollectionWithOverrides(engine_args, args.context, {"host", "port"}))
         {
             validateNamedCollection<ValidateKeysMultiset<ExternalDatabaseEqualKeysSet>>(
                 *named_collection,

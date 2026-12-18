@@ -3280,14 +3280,14 @@ def test_delta_kernel_internal_pruning(started_cluster):
         )
     )
 
-    assert result == 1
+    assert result == 3
     instance.query("SYSTEM FLUSH LOGS")
-    assert 1 == int(
+    assert 3 == int(
         instance.query(
             f"SELECT count() FROM system.text_log WHERE query_id = '{query_id}' and message ILIKE '%Scanned file%'"
         )
     )
-    assert 1 == int(
+    assert 3 == int(
         instance.query(
             f"SELECT count() FROM system.text_log WHERE query_id = '{query_id}' and message ILIKE '%Scanned file: {TABLE_NAME}/b=test2%'"
         )
@@ -4492,13 +4492,13 @@ def test_write_cancel_during_commit_keeps_data(started_cluster, partitioned):
     # ~DeltaLakePartitionedSink would see isCancelled() and cancelBuffers() would
     # unlink the just-committed files, leaving the Delta log pointing at missing
     # data (silent data loss). The fix clears the tracked sinks after a successful
-    # commit, so a late cancel has nothing to remove. This test uses the
-    # delta_lake_write_cancel_in_commit_window failpoint, which cancels the query in
-    # place inside the commit window exactly as KILL QUERY does, so nothing parks a
-    # pipeline worker inside IProcessor::work(). The two other write-failure tests
-    # cancel while consume() is still running, so they never reach the commit window.
+    # commit, so a late cancel has nothing to remove. This test pauses the
+    # committing thread inside the commit window via the delta_lake_write_commit_pause
+    # failpoint, KILLs the query while paused, lets the commit finish, then checks
+    # the committed rows survive. The two other write-failure tests cancel while
+    # consume() is still running, so they never reach the commit window.
     instance = started_cluster.instances["node1"]
-    failpoint = "delta_lake_write_cancel_in_commit_window"
+    failpoint = "delta_lake_write_commit_pause"
     table_name = randomize_table_name("test_write_commit_race")
     result_file = f"/var/lib/clickhouse/user_files/{table_name}_data"
 
@@ -4518,33 +4518,58 @@ def test_write_cancel_during_commit_keeps_data(started_cluster, partitioned):
         f"SETTINGS output_format_parquet_compression_method = 'none'"
     )
 
-    def failpoint_enabled():
-        return instance.query(
-            f"SELECT enabled FROM system.fail_points WHERE name = '{failpoint}'"
-        ).strip()
+    query_id = str(uuid.uuid4())
 
-    # ONCE failpoint: cancels the query inside onFinish(), after the data files are
-    # finalized and before the delta commit.
+    # PAUSEABLE_ONCE failpoint blocks the committing thread inside onFinish(),
+    # after the data files are finalized and before delta commit.
     instance.query(f"SYSTEM ENABLE FAILPOINT {failpoint}")
+
+    # An assertion raised inside a thread does not fail the test (pytest only turns
+    # it into a PytestUnhandledThreadExceptionWarning), so hand the worker's
+    # exception back to the main thread and re-raise it there. Without this the test
+    # could pass its row/file checks while the cancellation silently never happened.
+    insert_error = []
+
+    def run_insert():
+        # A valid INSERT (no throwIf): reaches onFinish and pauses in the commit
+        # window. max_block_size = 1 opens an inner sink per partition.
+        try:
+            _, error = instance.query_and_get_answer_with_error(
+                f"INSERT INTO {table_name} "
+                f"SELECT number::Int32, (number % 2)::Int32 "
+                f"FROM numbers(6) SETTINGS max_block_size = 1",
+                query_id=query_id,
+            )
+            # The KILL lands while paused, so the client sees QUERY_WAS_CANCELLED even
+            # though the commit itself completes.
+            assert "QUERY_WAS_CANCELLED" in error, f"unexpected insert error: {error}"
+        except BaseException as e:  # noqa: BLE001
+            insert_error.append(e)
+
+    insert_thread = threading.Thread(target=run_insert)
+    insert_thread.start()
     try:
-        assert failpoint_enabled() == "1"
+        # Wait until the committing thread has paused in the commit window. Bounded,
+        # so a failpoint that is never reached fails the test instead of hanging
+        # until the pytest session timeout.
+        instance.query(f"SYSTEM WAIT FAILPOINT {failpoint} PAUSE", timeout=60)
 
-        # A valid INSERT (no throwIf): reaches onFinish and cancels itself in the
-        # commit window. max_block_size = 1 opens an inner sink per partition.
-        _, error = instance.query_and_get_answer_with_error(
-            f"INSERT INTO {table_name} "
-            f"SELECT number::Int32, (number % 2)::Int32 "
-            f"FROM numbers(6) SETTINGS max_block_size = 1"
-        )
-        # The cancel lands in the commit window, so the client sees QUERY_WAS_CANCELLED
-        # even though the commit itself completes.
-        assert "QUERY_WAS_CANCELLED" in error, f"unexpected insert error: {error}"
-
-        # `enabled` went 1 -> 0 with no DISABLE in between, which only a fire can do;
-        # `0` on its own is also what an un-armed failpoint reads.
-        assert failpoint_enabled() == "0"
+        # KILL while paused: flips isCancelled() on the sink asynchronously. ASYNC
+        # (not SYNC) because the query is blocked at the failpoint, so a SYNC kill
+        # would deadlock with the notify below.
+        instance.query(f"KILL QUERY WHERE query_id='{query_id}' ASYNC")
+        # Give the executor cancel-watch thread time to propagate the cancel.
+        time.sleep(1)
+        # Let the commit proceed now that isCancelled() is (racily) set.
+        instance.query(f"SYSTEM NOTIFY FAILPOINT {failpoint}")
     finally:
         instance.query(f"SYSTEM DISABLE FAILPOINT {failpoint}")
+        insert_thread.join()
+
+    # Surface a worker-thread failure (e.g. the INSERT was never cancelled, which
+    # would make the checks below vacuous).
+    if insert_error:
+        raise insert_error[0]
 
     # Server stays alive after the cancelled-during-commit write.
     assert "1" == instance.query("SELECT 1").strip()
@@ -4799,6 +4824,135 @@ deltaLake{suffix}({cluster}
     # (not 3 because third deleted row is inside a different partition and represents a single row inside it)
     assert node.contains_in_log("Row indexes size 2 for file")
 
+    # A bare `count()` is eligible for the trivial-count optimization, which answers from the
+    # `numRecords` statistics of the surviving files: 4 here, because the deletion vector removes
+    # 2 more rows that those statistics still include. The assertions above use `ORDER BY all`,
+    # which resolves to `count()` and so makes `applyTrivialCountIfPossible` see the aggregate
+    # twice and decline, which is why they never exercised this path.
+    trivial_count_step = "ReadFromPreparedSource (Optimized trivial count)"
+
+    count_query_id = f"test_dv_count_{table_name}"
+    assert 2 == int(
+        node.query(
+            f"SELECT count() FROM {delta_function}", query_id=count_query_id
+        ).strip()
+    )
+    assert trivial_count_step not in node.query(
+        f"EXPLAIN SELECT count() FROM {delta_function}"
+    )
+    # That count went through the metadata-only stats scan, one of the two places the row counts
+    # are accumulated.
+    node.query("SYSTEM FLUSH LOGS")
+    assert 1 == int(
+        node.query(
+            f"SELECT count() FROM system.text_log WHERE query_id = '{count_query_id}' "
+            "AND message LIKE '%Updated statistics for snapshot version%'"
+        )
+    )
+
+    # Version 1 is the overwrite that precedes the DELETE, so that snapshot carries no deletion
+    # vector and the optimization still applies to it. This is the positive control for the pinned
+    # path: without it, the assertions below would also hold if the optimization had been disabled
+    # for every Delta table rather than declined for the files that carry a vector.
+    assert 5 == int(
+        node.query(
+            f"SELECT count() FROM {delta_function} SETTINGS delta_lake_snapshot_version = 1"
+        ).strip()
+    )
+    assert trivial_count_step in node.query(
+        f"EXPLAIN SELECT count() FROM {delta_function} SETTINGS delta_lake_snapshot_version = 1"
+    )
+
+    # A commit after the DELETE, so the version that carries the vector becomes an older snapshot
+    # and the counts below cannot be served by whatever the latest version happens to be.
+    df_appended = spark.createDataFrame(data=[(3, "z", "z")], schema=schema)
+    df_appended.write.format("delta").partitionBy("a").mode("append").save(path)
+    upload_directory(minio_client, bucket, path, "")
+
+    # The vector stays on the surviving file across later commits, so the newest version is
+    # over-counted too: 3 rows survive, while the statistics of its files still add up to 5.
+    assert 3 == int(node.query(f"SELECT count() FROM {delta_function}").strip())
+    assert trivial_count_step not in node.query(
+        f"EXPLAIN SELECT count() FROM {delta_function}"
+    )
+    # Version 2 is the DELETE itself. Reading it counts 2, the number of rows that version has,
+    # rather than the 4 its file statistics record.
+    assert 2 == int(
+        node.query(
+            f"SELECT count() FROM {delta_function} SETTINGS delta_lake_snapshot_version = 2"
+        ).strip()
+    )
+    assert trivial_count_step not in node.query(
+        f"EXPLAIN SELECT count() FROM {delta_function} SETTINGS delta_lake_snapshot_version = 2"
+    )
+
+    if on_cluster:
+        return
+
+    # Scanning a table before counting it makes the scan callback publish the statistics, which is
+    # the other place the row counts are accumulated: `getSnapshotStats` caches, and the callback
+    # only fills an empty cache, so whichever query runs first decides which of the two sites is
+    # exercised.
+    engine_table = table_name + "_engine"
+    node.query(f"DROP TABLE IF EXISTS {engine_table}")
+    node.query(
+        f"CREATE TABLE {engine_table} ENGINE=DeltaLake(s3, filename = '{table_name}/', "
+        f"format=Parquet, url = 'http://minio1:9001/{bucket}/')"
+    )
+    scan_query_id = f"test_dv_scan_{table_name}"
+    node.query(f"SELECT * FROM {engine_table} FORMAT Null", query_id=scan_query_id)
+    node.query("SYSTEM FLUSH LOGS")
+    assert 1 == int(
+        node.query(
+            f"SELECT count() FROM system.text_log WHERE query_id = '{scan_query_id}' "
+            "AND message LIKE '%Updated statistics from data files iterator for snapshot version%'"
+        )
+    )
+
+    assert 3 == int(node.query(f"SELECT count() FROM {engine_table}").strip())
+    assert trivial_count_step not in node.query(
+        f"EXPLAIN SELECT count() FROM {engine_table}"
+    )
+
+    # Positive control: a table with no deletion vector keeps the optimization, so the arms
+    # above distinguish "declined for this file" from "disabled for every Delta table".
+    plain_table = randomize_table_name("test_dv_plain")
+    write_delta_from_df(
+        spark, generate_data(spark, 0, 5), f"/{plain_table}", mode="overwrite"
+    )
+    upload_directory(minio_client, bucket, f"/{plain_table}", "")
+    create_delta_table(node, "s3", plain_table, started_cluster)
+    assert 5 == int(node.query(f"SELECT count() FROM {plain_table}").strip())
+    assert trivial_count_step in node.query(
+        f"EXPLAIN SELECT count() FROM {plain_table}"
+    )
+
+    # The control above counts before it scans, so its row count comes from the metadata-only stats
+    # scan. Reading the same data through a table that is scanned first covers the other site in
+    # the direction where it must still report a number, which the deletion-vector assertions above
+    # cannot check: they only require it to report nothing.
+    plain_scanned = plain_table + "_scanned"
+    node.query(f"DROP TABLE IF EXISTS {plain_scanned}")
+    node.query(
+        f"CREATE TABLE {plain_scanned} ENGINE=DeltaLake(s3, filename = '{plain_table}/', "
+        f"format=Parquet, url = 'http://minio1:9001/{bucket}/')"
+    )
+    plain_scan_query_id = f"test_dv_plain_scan_{table_name}"
+    node.query(
+        f"SELECT * FROM {plain_scanned} FORMAT Null", query_id=plain_scan_query_id
+    )
+    node.query("SYSTEM FLUSH LOGS")
+    assert 1 == int(
+        node.query(
+            f"SELECT count() FROM system.text_log WHERE query_id = '{plain_scan_query_id}' "
+            "AND message LIKE '%Updated statistics from data files iterator for snapshot version%'"
+        )
+    )
+    assert 5 == int(node.query(f"SELECT count() FROM {plain_scanned}").strip())
+    assert trivial_count_step in node.query(
+        f"EXPLAIN SELECT count() FROM {plain_scanned}"
+    )
+
 
 @pytest.mark.parametrize("cluster", [False, True])
 def test_partition_columns_jumbled(started_cluster, cluster):
@@ -4934,6 +5088,21 @@ def test_table_statistics(started_cluster):
     instance = started_cluster.instances["node1"]
     spark = started_cluster.spark_session
     TABLE_NAME = randomize_table_name("test_table_statistics")
+    minio_client = started_cluster.minio_client
+    bucket = started_cluster.minio_bucket
+
+    def get_parquet_files_size(table_name):
+        """Calculate total size of parquet files in S3 for the Delta table."""
+        total_size = 0
+        s3_objects = minio_client.list_objects(bucket, table_name, recursive=True)
+        for obj in s3_objects:
+            # Only count parquet files, exclude _delta_log directory
+            if (
+                obj.object_name.endswith(".parquet")
+                and "/_delta_log/" not in obj.object_name
+            ):
+                total_size += obj.size
+        return total_size
 
     delta_path = f"/{TABLE_NAME}"
     write_delta_from_df(
@@ -4967,7 +5136,16 @@ def test_table_statistics(started_cluster):
         started_cluster,
     )
 
-    assert 1200 == int(instance.query(f"SELECT count() FROM {TABLE_NAME}"))
+    result = instance.query(
+        f"SELECT total_rows, total_bytes FROM system.tables WHERE name = '{TABLE_NAME}'"
+    )
+
+    total_rows, total_bytes = map(lambda x: int(x), result.strip().split("\t"))
+    expected_rows = 1200
+    expected_bytes = get_parquet_files_size(TABLE_NAME)
+
+    assert total_rows == expected_rows
+    assert total_bytes == expected_bytes
 
     write_delta_from_df(
         spark,
@@ -4984,7 +5162,16 @@ def test_table_statistics(started_cluster):
         "",
     )
 
-    assert 1300 == int(instance.query(f"SELECT count() FROM {TABLE_NAME}"))
+    result = instance.query(
+        f"SELECT total_rows, total_bytes FROM system.tables WHERE name = '{TABLE_NAME}'"
+    )
+
+    total_rows, total_bytes = map(lambda x: int(x), result.strip().split("\t"))
+    expected_rows = 1300
+    expected_bytes = get_parquet_files_size(TABLE_NAME)
+
+    assert total_rows == expected_rows
+    assert total_bytes == expected_bytes
 
     def check_with_condition(count, start_row, snapshot_version):
         expected_rows = start_row + 100

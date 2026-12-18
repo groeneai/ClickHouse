@@ -24,7 +24,6 @@ namespace DataLake
 using StorageType = DB::DatabaseDataLakeStorageType;
 StorageType parseStorageTypeFromLocation(const std::string & location);
 StorageType parseStorageTypeFromString(const std::string &type);
-std::optional<StorageType> tryParseStorageTypeFromString(const std::string & type);
 
 /// Registry of `ALTER DATABASE ... MODIFY SETTING` validators. Each catalog that
 /// supports altering settings registers its own validator; catalog types without
@@ -256,7 +255,14 @@ public:
 
     virtual bool managesTableLocation() const { return false; }
 
+    /// Whether `updateMetadata` is implemented. Check before staging files for a catalog commit.
+    [[nodiscard]] virtual bool supportsMetadataUpdates() const { return false; }
+
     /// Updates metadata in catalog.
+    /// Returns `true` on success and `false` only on a confirmed conflict that permits cleanup and retry.
+    /// Throws `ICEBERG_COMMIT_REJECTED` on a definite rejection that permits cleanup, or `ICEBERG_COMMIT_STATE_UNKNOWN`
+    /// when the outcome cannot be established. Other exceptions must also conservatively preserve the written files.
+    /// Internal retries must not turn an applied commit with a lost response into a reported conflict.
     virtual bool updateMetadata(const String & namespace_name, const String & table_name, const String & new_metadata_path, Poco::JSON::Object::Ptr new_snapshot) const;
 
     /// Commit a schema evolution (ADD/DROP/MODIFY/RENAME COLUMN) to the catalog.
@@ -283,6 +289,11 @@ public:
     virtual bool isTransactional() const { return false; }
 
     virtual CredentialsRefreshCallback getCredentialsConfigurationCallback(const DB::StorageID & /*storage_id*/)
+    {
+        return std::nullopt;
+    }
+
+    virtual CredentialsRefreshCallback getWriteCredentialsConfigurationCallback(const DB::StorageID & /*storage_id*/)
     {
         return std::nullopt;
     }

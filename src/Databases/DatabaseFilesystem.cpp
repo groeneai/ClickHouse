@@ -4,6 +4,7 @@
 #include <Access/ContextAccess.h>
 #include <Access/Common/AccessFlags.h>
 #include <Common/Logger.h>
+#include <Common/logger_useful.h>
 #include <Common/quoteString.h>
 #include <Core/Settings.h>
 #include <IO/Operators.h>
@@ -17,6 +18,8 @@
 #include <Storages/IStorage.h>
 #include <TableFunctions/TableFunctionFactory.h>
 #include <Common/filesystemHelpers.h>
+#include <Common/parseGlobs.h>
+#include <Common/StringUtils.h>
 #include <Formats/FormatFactory.h>
 
 #include <filesystem>
@@ -41,7 +44,33 @@ namespace ErrorCodes
     extern const int FILE_DOESNT_EXIST;
 }
 
-DatabaseFilesystem::DatabaseFilesystem(const String & name_, const String & path_, ContextPtr context_)
+namespace
+{
+
+/// Whether `table_path`, already normalized, stays inside `directory`. The `file` table function
+/// expands `{a,b}` groups before it walks the filesystem and does not normalize the result, so an
+/// alternative carrying a `..` is refused instead of being resolved against a possible symlink.
+bool isInsideDirectory(const String & table_path, const String & directory)
+{
+    if (!containsGlobs(table_path))
+        return fileOrSymlinkPathStartsWith(table_path, directory);
+
+    for (const auto & expanded_path : expandSelectionGlob(table_path))
+    {
+        for (const auto & component : fs::path(expanded_path))
+            if (component == "..")
+                return false;
+
+        if (!fileOrSymlinkPathStartsWith(expanded_path, directory))
+            return false;
+    }
+    return true;
+}
+
+}
+
+DatabaseFilesystem::DatabaseFilesystem(
+    const String & name_, const String & path_, ContextPtr context_, bool is_internal_metadata_replay)
     : IDatabase(name_), WithContext(context_->getGlobalContext()), path(path_), log(getLogger("DatabaseFileSystem(" + name_ + ")"))
 {
     bool is_local = context_->getApplicationType() == Context::ApplicationType::LOCAL;
@@ -61,7 +90,15 @@ DatabaseFilesystem::DatabaseFilesystem(const String & name_, const String & path
     }
 
     if (!fs::exists(path))
-        throw Exception(ErrorCodes::BAD_ARGUMENTS, "Path does not exist: {}", path);
+    {
+        /// Metadata loading stops at the first exception, so refusing the server's own startup replay here
+        /// would make a directory removed since then enough to stop the server from starting. Tables resolve
+        /// their file on access, so an unreachable path costs only the tables; the database still drops.
+        if (!is_internal_metadata_replay)
+            throw Exception(ErrorCodes::BAD_ARGUMENTS, "Path does not exist: {}", path);
+
+        LOG_WARNING(log, "Path does not exist: {}. The database has no tables until it reappears", path);
+    }
 }
 
 std::string DatabaseFilesystem::getTablePath(const std::string & table_name) const
@@ -91,6 +128,10 @@ bool DatabaseFilesystem::checkTableFilePath(const std::string & table_path, Cont
         /// Access denied is thrown regardless of 'throw_on_error'
         throw Exception(ErrorCodes::PATH_ACCESS_DENIED, "File is not inside {}", user_files_path);
     }
+
+    /// A table of this database is a file under its own directory, not anywhere in `user_files`.
+    if (check_path && !isInsideDirectory(table_path, path))
+        throw Exception(ErrorCodes::PATH_ACCESS_DENIED, "File is not inside the database directory {}", path);
 
     if (!containsGlobs(table_path))
     {
@@ -298,57 +339,19 @@ void registerDatabaseFilesystem(DatabaseFactory & factory)
             init_path = safeGetLiteralValue<String>(arguments[0], engine_name);
         }
 
-        return std::make_shared<DatabaseFilesystem>(args.database_name, init_path, args.context);
+        /// The loader flag, not `internal`, is the discriminator: an internal query is not necessarily the
+        /// server's own replay, because wrappers run user statements as internal ones.
+        const bool is_internal_metadata_replay
+            = args.is_metadata_replay && args.mode >= LoadingStrictnessLevel::ATTACH;
+
+        return std::make_shared<DatabaseFilesystem>(args.database_name, init_path, args.context, is_internal_metadata_replay);
     };
     factory.registerDatabase("Filesystem", create_fn, {
         .supports_arguments = true,
         .is_external = true,
         .source_access_type = AccessTypeObjects::Source::FILE,
     }, Documentation{
-        .description = R"DOCS_MD(
-The `Filesystem` database engine exposes files in a local directory as read-only tables. A table name is resolved as a path relative to the database directory and is read using the [`file`](/reference/functions/table-functions/file) table function.
-
-## Creating a database {#creating-a-database}
-
-```sql
-CREATE DATABASE files
-ENGINE = Filesystem([path]);
-```
-
-`path` is the directory that contains the files. If it is omitted, ClickHouse uses the current directory in `clickhouse-local` and the `user_files` directory in ClickHouse server.
-
-## Usage {#usage}
-
-For example, with `data.csv` in the selected directory:
-
-```sql
-CREATE DATABASE files ENGINE = Filesystem('imports');
-
-SELECT * FROM files.`data.csv`;
-```
-
-The table name can include a relative path beneath the database directory. The table schema and format are inferred in the same way as for the `file` table function.
-
-The database owns no table definitions: tables are created when their files are first resolved and are only cached for subsequent access. `CREATE TABLE`, `INSERT`, and other writes through this database are not supported.
-
-## Access control {#access-control}
-
-On ClickHouse server, the database directory and every resolved file must be inside [`user_files_path`](/reference/settings/server-settings/settings#user_files_path); this restriction also applies after following symlinks. `clickhouse-local` is not restricted to `user_files_path`.
-
-Creating this database requires `READ` and `WRITE` source grants on `FILE`, regardless of [`table_engines_require_grant`](/reference/settings/server-settings/settings/other#table_engines_require_grant). Grant them with, for example:
-
-```sql
-GRANT READ, WRITE ON FILE TO user_name;
-```
-
-See the [`SOURCES` privileges](/reference/statements/grant#sources) for version and compatibility details.
-
-## See also {#see-also}
-
-- [`file` table function](/reference/functions/table-functions/file)
-- [S3 database engine](/reference/engines/database-engines/s3)
-- [HDFS database engine](/reference/engines/database-engines/hdfs)
-)DOCS_MD",
+        .description = "A read-only database that exposes files in a directory on the local filesystem as tables, queryable by their path.",
         .syntax = "ENGINE = Filesystem([path])",
         .related = {"S3", "HDFS"}});
 }

@@ -13,6 +13,7 @@
 #include <IO/Archives/ArchiveUtils.h>
 #include <IO/Archives/hasRegisteredArchiveFileExtension.h>
 #include <Interpreters/Context.h>
+#include <Storages/NamedCollectionsHelpers.h>
 #include <Storages/ObjectStorage/S3/Configuration.h>
 #include <filesystem>
 
@@ -109,14 +110,14 @@ namespace
         {
             location.uri = location.collection->get<String>("url");
             if (location.collection->has("filename"))
-                location.uri = std::filesystem::path(location.uri) / location.collection->get<String>("filename");
+                location.uri = appendFilenameToNamedCollectionURL(location.uri, location.collection->get<String>("filename"));
 
             if (args.size() > 1)
                 throw Exception(
                     ErrorCodes::NUMBER_OF_ARGUMENTS_DOESNT_MATCH,
                     "Backup S3 requires 1 or 2 arguments: named_collection, [filename]");
             if (args.size() == 1)
-                location.uri = std::filesystem::path(location.uri) / args[0].safeGet<String>();
+                location.uri = appendFilenameToNamedCollectionURL(location.uri, args[0].safeGet<String>());
         }
         else
         {
@@ -304,8 +305,19 @@ void registerBackupEngineS3(BackupFactory & factory)
                 /// copy: `BackupImpl::writeBackupMetadata` decides whether the base backup may take this
                 /// backup's credentials by comparing the two locators as text, and a locator resolved on
                 /// one side alone no longer matches the other written the same way.
-                if (!StorageS3Configuration::collectCredentials(params.backup_info.function_arg->clone(), auth_settings, params.context))
-                    throw Exception(ErrorCodes::BAD_ARGUMENTS, "Invalid argument: {}", params.backup_info.function_arg->formatForErrorMessage());
+                /// The rejected argument is never echoed, so both failure modes report the same way:
+                /// a nested map like `headers(..)` is masked only by its enclosing formatter, so
+                /// formatting one alone prints its values, and evaluating one can throw quoting it.
+                try
+                {
+                    if (!StorageS3Configuration::collectCredentials(
+                            params.backup_info.function_arg->clone(), auth_settings, params.context))
+                        throw Exception(ErrorCodes::BAD_ARGUMENTS, "Invalid S3 extra credentials");
+                }
+                catch (const Exception &)
+                {
+                    throw Exception(ErrorCodes::BAD_ARGUMENTS, "Invalid S3 extra credentials");
+                }
 
                 role_arn = std::move(auth_settings[S3AuthSetting::role_arn]);
                 role_session_name = std::move(auth_settings[S3AuthSetting::role_session_name]);

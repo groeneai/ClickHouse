@@ -1,6 +1,10 @@
 #include <Storages/MergeTree/WhatIfIndexEstimator.h>
 
 #include <Access/Common/AccessFlags.h>
+#include <Analyzer/TableFunctionNode.h>
+#include <Analyzer/TableNode.h>
+#include <Analyzer/Utils.h>
+#include <Interpreters/ApplyWithSubqueryVisitor.h>
 #include <Interpreters/Context.h>
 #include <Interpreters/HypotheticalObjectStore.h>
 #include <Interpreters/InterpreterSelectQueryAnalyzer.h>
@@ -15,11 +19,8 @@
 #include <Processors/QueryPlan/ReadFromMergeTree.h>
 #include <Storages/MergeTree/KeyCondition.h>
 #include <Storages/MergeTree/MergeTreeData.h>
+#include <Storages/StorageProxy.h>
 #include <Storages/MergeTree/MergeTreeIndices.h>
-#include <Storages/MergeTree/MergeTreeSettings.h>
-#include <Parsers/ASTAlterQuery.h>
-#include <Interpreters/InterpreterHypotheticalObjectQuery.h>
-#include <Storages/ProjectionsDescription.h>
 #include <Storages/MergeTree/WhatIfEmpiricalEstimator.h>
 #include <Storages/MergeTree/WhatIfFilterAnalysis.h>
 #include <Storages/MergeTree/WhatIfSettings.h>
@@ -63,10 +64,36 @@ void collectReadSteps(const QueryPlan::Node * node, std::vector<ReadFromMergeTre
         collectReadSteps(child, steps);
 }
 
-/// Resolve the source table from the query
+/// the one `MergeTree` table in the `FROM` clauses of the query, as the plan has one read step
+std::shared_ptr<MergeTreeData> tryResolveSingleMergeTree(const QueryTreeNodePtr & query_tree)
+{
+    std::shared_ptr<MergeTreeData> result;
+    const auto root = std::static_pointer_cast<ITableExpressionNode>(query_tree);
+    for (const auto & node : extractTableExpressions(root, /* add_array_join = */ false, /* recursive = */ true))
+    {
+        StoragePtr storage;
+        if (const auto * table = node->as<TableNode>())
+            storage = table->getStorage();
+        else if (const auto * table_function = node->as<TableFunctionNode>())
+            storage = table_function->getStorage();
+
+        auto data = castStorage<MergeTreeData>(storage, DeferredTable::Load);
+        if (!data)
+            continue;
+        if (result)
+            return nullptr;
+        result = std::move(data);
+    }
+    return result;
+}
+
+/// the same for the old analyzer, which has no query tree
 StoragePtr tryResolveSingleTable(const ASTPtr & query, const ContextPtr & context)
 {
-    const auto * union_query = query->as<ASTSelectWithUnionQuery>();
+    /// a cte in FROM is a subquery, as in the old interpreter
+    auto query_with_subqueries = query->clone();
+    ApplyWithSubqueryVisitor::visit(query_with_subqueries);
+    const auto * union_query = query_with_subqueries->as<ASTSelectWithUnionQuery>();
     if (!union_query || !union_query->list_of_selects || union_query->list_of_selects->children.size() != 1)
         return nullptr;
     const auto * select = union_query->list_of_selects->children.front()->as<ASTSelectQuery>();
@@ -78,51 +105,9 @@ StoragePtr tryResolveSingleTable(const ASTPtr & query, const ContextPtr & contex
     return joined_tables.getLeftTableStorage();
 }
 
-/// projections are stored but not estimated yet, so report them instead of dropping them.
-/// whoever adds the estimate must also require SELECT on the projection's columns, the way
-/// evaluateIndex does, since it will read them
-void appendProjectionCandidates(
-    WhatIfResult & result, const HypotheticalObjectStore & store, const MergeTreeData & data, const ContextPtr & context)
-{
-    auto metadata = data.getInMemoryMetadataPtr(context, /* bypass_metadata_cache = */ false);
-    for (const auto & projection : store.getProjectionsForTable(data.getStorageID()))
-    {
-        WhatIfCandidateResult r;
-        r.name = projection.name;
-        r.type = projection.type == ProjectionDescription::Type::Aggregate ? "projection (aggregate)" : "projection (normal)";
-        r.status = WhatIfCandidateResult::NotApplicable;
-        r.not_applicable_reason = "EXPLAIN WHATIF does not estimate hypothetical projections yet";
-
-        /// re-run the same ADD PROJECTION validation as CREATE did, so both a dropped column and a
-        /// later MODIFY SETTING that disables the projection's features surface as drift
-        try
-        {
-            checkHypotheticalProjectionIsAddable(data, metadata, projection.definition_ast, /*if_not_exists=*/false, context);
-        }
-        catch (const Exception &)
-        {
-            r.not_applicable_reason = "Hypothetical projection can no longer be added to this table: "
-                + getCurrentExceptionMessage(false);
-        }
-
-        result.candidates.push_back(std::move(r));
-    }
-}
-
-/// only when the store held nothing for this table
-void appendNoCandidatesRow(WhatIfResult & result)
-{
-    WhatIfCandidateResult none;
-    none.name = "(none)";
-    none.status = WhatIfCandidateResult::NotApplicable;
-    none.not_applicable_reason = "No hypothetical indexes or projections defined for this table. "
-        "Use CREATE HYPOTHETICAL INDEX or CREATE HYPOTHETICAL PROJECTION to define one.";
-    result.candidates.push_back(std::move(none));
-}
-
-/// nothing was scanned, so every candidate gets the same reason
+/// Nothing was scanned, so mark every candidate not-applicable with the same reason
 WhatIfResult buildResultWithoutScan(
-    const MergeTreeData & data, const HypotheticalObjectStore & store, const String & reason, const ContextPtr & context)
+    const MergeTreeData & data, const HypotheticalObjectStore & store, const String & reason)
 {
     WhatIfResult result;
     result.database = data.getStorageID().getDatabaseName();
@@ -136,9 +121,14 @@ WhatIfResult buildResultWithoutScan(
         r.not_applicable_reason = reason;
         result.candidates.push_back(std::move(r));
     }
-    appendProjectionCandidates(result, store, data, context);
     if (result.candidates.empty())
-        appendNoCandidatesRow(result);
+    {
+        WhatIfCandidateResult none;
+        none.name = "(none)";
+        none.status = WhatIfCandidateResult::NotApplicable;
+        none.not_applicable_reason = "No hypothetical indexes defined for this table.";
+        result.candidates.push_back(std::move(none));
+    }
     return result;
 }
 
@@ -351,9 +341,11 @@ WhatIfResult estimateHypotheticalIndexes(
     QueryPlan plan;
     ContextPtr plan_context = local_context;
 
+    QueryTreeNodePtr analyzed_query;
     if (local_context->getSettingsRef()[Setting::allow_experimental_analyzer])
     {
         InterpreterSelectQueryAnalyzer interpreter(select_query_copy, local_context, query_options);
+        analyzed_query = interpreter.getQueryTree()->clone();
         plan_context = interpreter.getContext();
         plan = std::move(interpreter).extractQueryPlan();
     }
@@ -371,13 +363,15 @@ WhatIfResult estimateHypotheticalIndexes(
 
     if (read_steps.empty())
     {
-        auto storage = tryResolveSingleTable(select_query, local_context);
         const auto & store = local_context->getHypotheticalObjectStore();
-        if (const auto * mt = dynamic_cast<const MergeTreeData *>(storage.get()))
+        const auto mt = analyzed_query
+            ? tryResolveSingleMergeTree(analyzed_query)
+            : castStorage<MergeTreeData>(tryResolveSingleTable(select_query, local_context), DeferredTable::Load);
+        if (mt)
         {
             /// Empty table -> ReadNothing, report a zero baseline
             if (mt->getActivePartsCount() == 0)
-                return buildResultWithoutScan(*mt, store, "Table is empty, so there is no data to estimate a benefit", local_context);
+                return buildResultWithoutScan(*mt, store, "Table is empty, so there is no data to estimate a benefit");
 
             /// The plan answers the query without reading the table's parts at all: a trivial
             /// count, a minmax_count or exact-count projection, or a projection that selected no
@@ -400,8 +394,7 @@ WhatIfResult estimateHypotheticalIndexes(
             }
 
             return buildResultWithoutScan(
-                *mt, store, "The query is answered without reading the table's parts, so an index on them would not be read",
-                local_context);
+                *mt, store, "The query is answered without reading the table's parts, so an index on them would not be read");
         }
 
         throw Exception(ErrorCodes::NOT_IMPLEMENTED,
@@ -485,6 +478,18 @@ WhatIfResult estimateHypotheticalIndexes(
     const auto & store = context->getHypotheticalObjectStore();
     auto hypo_indexes = store.getForTable(data.getStorageID());
 
+    if (hypo_indexes.empty())
+    {
+        WhatIfCandidateResult no_index;
+        no_index.name = "(none)";
+        no_index.status = WhatIfCandidateResult::NotApplicable;
+        no_index.not_applicable_reason = "No hypothetical indexes defined for this table. "
+            "Use CREATE HYPOTHETICAL INDEX to define one.";
+        result.candidates.push_back(std::move(no_index));
+        validate_forced_indices();
+        return result;
+    }
+
     String blanket_not_applicable_reason;
     if (query_with_final)
         blanket_not_applicable_reason = "EXPLAIN WHATIF cannot accurately model skip-index pruning under FINAL "
@@ -567,11 +572,6 @@ WhatIfResult estimateHypotheticalIndexes(
         combined.total_marks = combined_total_marks;
         result.candidates.push_back(std::move(combined));
     }
-
-    appendProjectionCandidates(result, store, data, context);
-
-    if (result.candidates.empty())
-        appendNoCandidatesRow(result);
 
     return result;
 }

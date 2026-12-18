@@ -124,7 +124,7 @@ void TableFunctionURL::parseArguments(const ASTPtr & ast, ContextPtr context)
 
 void TableFunctionURL::parseArgumentsImpl(ASTs & args, const ContextPtr & context)
 {
-    if (auto named_collection = tryGetNamedCollectionWithOverrides(args, context))
+    if (auto named_collection = tryGetNamedCollectionWithOverrides(args, context, /*destination_keys=*/ {"url", "headers"}))
     {
         StorageURL::processNamedCollectionResult(configuration, *named_collection);
 
@@ -135,6 +135,10 @@ void TableFunctionURL::parseArgumentsImpl(ASTs & args, const ContextPtr & contex
         format = configuration.format;
 
         StorageURL::evalArgsAndCollectHeaders(args, configuration.headers, context);
+
+        /// Resolving the stored `url` against `url_base` replaces it, which could send the stored credentials to another host.
+        if (StorageURL::resolveURLBase(filename, context->getSettingsRef()[Setting::url_base].value) != filename)
+            checkNamedCollectionOverride(*named_collection, "url", context, /*destination_keys=*/ {"url", "headers"});
     }
     else
     {
@@ -250,7 +254,7 @@ void TableFunctionURL::buildDelegate(URLSchemeTarget target, const ContextPtr & 
 
     /// Use the delegate's own access URI for source-access filtering instead of approximating it
     /// from `filename`. This keeps filtered source grants consistent with calling the delegate
-    /// directly: e.g. `azureBlobStorage` filters on `blob_path.path` (not the full `az://...` URL),
+    /// directly: e.g. `azureBlobStorage` filters on the URL of the blob (not the `az://...` URL as typed),
     /// `file` reports an empty URI, while `s3`/`hdfs` report the full URL as before.
     delegate_function_uri = delegate->getFunctionURI();
 
@@ -267,15 +271,25 @@ StoragePtr TableFunctionURL::executeImpl(
     /// reports the delegate's engine name and access URI, so the outer check (or the caller that
     /// explicitly disabled it and took over) has already covered exactly the delegate's source.
     if (delegate)
+    {
+        /// The query text still names `url`, while the delegate is a different backend. If the delegate
+        /// created its `*Cluster` storage for `parallel_replicas_for_cluster_engines`, the forwarded query
+        /// would be rewritten from the surface AST name into `urlCluster(...)` - a function that rejects
+        /// every non-HTTP scheme - and with the argument grammar of the delegate rather than of `url`.
+        /// Scheme dispatch is therefore resolved on this node: the delegate builds its plain storage.
+        ContextMutablePtr delegate_context = Context::createCopy(context);
+        delegate_context->setSetting("parallel_replicas_for_cluster_engines", false);
+
         return delegate->execute(
             ast_function,
-            context,
+            delegate_context,
             table_name,
             std::move(cached_columns),
             /*use_global_context=*/false,
             is_insert_query,
             /*check_create_temporary_table=*/false,
             /*check_source_access=*/false);
+    }
 
     /// Stored columns accompany a table definition rather than an ad-hoc query, so creation and
     /// replay must resolve to the same storage.
@@ -342,7 +356,7 @@ StoragePtr TableFunctionURL::getStorage(
         && !is_insert_query
         && !use_web_wildcard;
 
-    if (can_use_parallel_replicas)
+    if (can_use_parallel_replicas && !context->isSQLSecurityOverriddenBody())
     {
         return std::make_shared<StorageURLCluster>(
             context,
@@ -553,6 +567,8 @@ SELECT * FROM url('s3://clickhouse-public-datasets/hits_compatible/hits.csv');
 ```
 
 Scheme dispatch is not yet wired through [`urlCluster`](/reference/functions/table-functions/urlCluster): a non-`http(s)` scheme passed to `urlCluster` is rejected with an error. Use the corresponding cluster function (`s3Cluster`, `azureBlobStorageCluster`, `hdfsCluster`, …) for those backends instead.
+
+For the same reason, a dispatched `url` call is read on the node that received the query: the [parallel_replicas_for_cluster_engines](/reference/settings/session-settings/parallel-replicas#parallel_replicas_for_cluster_engines) fan-out is not applied to it. Use the corresponding cluster function directly when you want the read distributed across replicas.
 
 ## Globs in URL {#globs-in-url}
 

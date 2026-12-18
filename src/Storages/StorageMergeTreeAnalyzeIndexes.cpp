@@ -17,10 +17,12 @@
 #include <Storages/StorageDummy.h>
 #include <Storages/StorageInMemoryMetadata.h>
 #include <Storages/StorageMergeTreeAnalyzeIndexes.h>
+#include <Storages/StorageProxy.h>
 #include <Parsers/ASTSelectQuery.h>
 #include <Storages/ColumnsDescription.h>
 #include <Storages/System/getQueriedColumnsMaskAndHeader.h>
 #include <Access/Common/AccessFlags.h>
+#include <Access/EnabledRowPolicies.h>
 #include <Processors/QueryPlan/QueryPlan.h>
 #include <Processors/QueryPlan/SourceStepWithFilter.h>
 #include <Processors/ISource.h>
@@ -32,6 +34,7 @@ namespace DB
 
 namespace ErrorCodes
 {
+    extern const int ACCESS_DENIED;
     extern const int BAD_ARGUMENTS;
 }
 
@@ -128,7 +131,7 @@ protected:
         auto reader_settings = MergeTreeReaderSettings::createForQuery(context, *table_settings, query_info);
 
         const auto metadata_snapshot = storage->getInMemoryMetadataPtr(context, false);
-        const auto * merge_tree_data = dynamic_cast<const MergeTreeData *>(storage.get());
+        const auto * merge_tree_data = castStorage<MergeTreeData>(storage, DeferredTable::Load).get();
         if (!merge_tree_data)
             throw Exception(ErrorCodes::BAD_ARGUMENTS, "Storage MergeTreeAnalyzeIndexes expected MergeTree table, got: {}", storage->getName());
 
@@ -305,11 +308,11 @@ StorageMergeTreeAnalyzeIndexes::StorageMergeTreeAnalyzeIndexes(
     const ASTPtr & predicate_,
     const OptionalVectorSearchParameters & vector_search_parameters_)
     : StorageWithCommonVirtualColumns(table_id_)
-    , source_table(source_table_)
+    , source_table(resolveStorageProxyLoading(source_table_))
     , predicate(predicate_)
     , vector_search_parameters(vector_search_parameters_)
 {
-    const auto * merge_tree_data = dynamic_cast<const MergeTreeData *>(source_table.get());
+    const auto * merge_tree_data = castStorage<MergeTreeData>(source_table, DeferredTable::Load).get();
     if (!merge_tree_data)
         throw Exception(ErrorCodes::BAD_ARGUMENTS, "Storage MergeTreeAnalyzeIndexes expected MergeTree table, got: {}", source_table->getName());
 
@@ -347,7 +350,19 @@ void StorageMergeTreeAnalyzeIndexes::readImpl(
     size_t /*max_block_size*/,
     size_t num_streams)
 {
-    context->checkAccess(AccessType::SELECT, source_table->getStorageID());
+    auto source_storage_id = source_table->getStorageID();
+    context->checkAccess(AccessType::SELECT, source_storage_id);
+
+    /// The indexes are analyzed for all the rows of the table, and a row policy cannot be applied to granules.
+    /// The ranges that are left for a predicate tell whether the table has rows that match it,
+    /// so a user could find out about the rows that a row policy hides, one predicate after another.
+    auto row_policy_filter = context->getRowPolicyFilter(
+        source_storage_id.getDatabaseName(), source_storage_id.getTableName(), RowPolicyFilterType::SELECT_FILTER);
+    if (row_policy_filter && !row_policy_filter->isAlwaysTrue())
+        throw Exception(ErrorCodes::ACCESS_DENIED,
+            "Cannot read from `mergeTreeAnalyzeIndexes` because a row policy is applied on table {}. "
+            "Analyzing the indexes could violate the row policy",
+            source_storage_id.getNameForLogs());
 
     auto sample = storage_snapshot->metadata->getSampleBlock();
     auto [columns_mask, header] = getQueriedColumnsMaskAndHeader(sample, column_names);

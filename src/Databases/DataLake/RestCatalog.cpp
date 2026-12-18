@@ -17,14 +17,15 @@
 #include <Databases/DataLake/RestCatalog.h>
 #include <Databases/DataLake/DatabaseDataLakeSettings.h>
 #include <Databases/DataLake/StorageCredentials.h>
-
 #include <base/find_symbols.h>
 #include <Core/Settings.h>
 #include <Common/escapeForFileName.h>
 #include <Common/threadPoolCallbackRunner.h>
 #include <Common/Base64.h>
 #include <Common/checkStackSize.h>
+#include <Common/CurrentThread.h>
 #include <Common/HTTPHeaderFilter.h>
+#include <Common/NetException.h>
 
 #include <IO/ConnectionTimeouts.h>
 #include <IO/GCPOAuth.h>
@@ -34,6 +35,8 @@
 #include <IO/WriteBufferFromString.h>
 #include <IO/Operators.h>
 #include <Interpreters/Context.h>
+#include <Interpreters/ProcessList.h>
+#include <base/sleep.h>
 #include <filesystem>
 
 #include <Storages/ObjectStorage/DataLakes/Iceberg/IcebergMetadata.h>
@@ -46,6 +49,7 @@
 #include <Poco/Net/HTTPClientSession.h>
 #include <Poco/Net/HTTPResponse.h>
 #include <Poco/Net/HTTPSClientSession.h>
+#include <Poco/Net/NetException.h>
 #include <Poco/Net/SSLManager.h>
 #include <Poco/StreamCopier.h>
 #include <Poco/Util/AbstractConfiguration.h>
@@ -59,6 +63,8 @@
 namespace DB::ErrorCodes
 {
     extern const int DATALAKE_DATABASE_ERROR;
+    extern const int ICEBERG_COMMIT_REJECTED;
+    extern const int ICEBERG_COMMIT_STATE_UNKNOWN;
     extern const int LOGICAL_ERROR;
     extern const int BAD_ARGUMENTS;
     extern const int FAULT_INJECTED;
@@ -199,6 +205,7 @@ RestCatalog::RestCatalog(
     const std::string & auth_header_,
     const std::string & oauth_server_uri_,
     bool oauth_server_use_request_body_,
+    bool flat_namespaces_,
     DB::ContextPtr context_)
     : ICatalog(warehouse_)
     , DB::WithContext(context_)
@@ -207,6 +214,7 @@ RestCatalog::RestCatalog(
     , auth_scope(auth_scope_)
     , oauth_server_uri(oauth_server_uri_)
     , oauth_server_use_request_body(oauth_server_use_request_body_)
+    , flat_namespaces(flat_namespaces_)
 {
     CatalogState initial_state;
     if (!catalog_credential_.empty())
@@ -233,6 +241,7 @@ RestCatalog::RestCatalog(
     const std::string & auth_scope_,
     const std::string & oauth_server_uri_,
     bool oauth_server_use_request_body_,
+    bool flat_namespaces_,
     DB::ContextPtr context_)
     : ICatalog(warehouse_)
     , DB::WithContext(context_)
@@ -241,6 +250,7 @@ RestCatalog::RestCatalog(
     , auth_scope(auth_scope_)
     , oauth_server_uri(oauth_server_uri_)
     , oauth_server_use_request_body(oauth_server_use_request_body_)
+    , flat_namespaces(flat_namespaces_)
 {
 }
 
@@ -343,8 +353,9 @@ OneLakeCatalog::OneLakeCatalog(
     const std::string & auth_scope_,
     const std::string & oauth_server_uri_,
     bool oauth_server_use_request_body_,
+    bool flat_namespaces_,
     DB::ContextPtr context_)
-    : RestCatalog(warehouse_, base_url_, auth_scope_, oauth_server_uri_, oauth_server_use_request_body_, context_)
+    : RestCatalog(warehouse_, base_url_, auth_scope_, oauth_server_uri_, oauth_server_use_request_body_, flat_namespaces_, context_)
 {
     CatalogState initial_state;
     initial_state.tenant_id = onelake_tenant_id;
@@ -629,8 +640,9 @@ HorizonCatalog::HorizonCatalog(
     const std::string & auth_header_,
     const std::string & oauth_server_uri_,
     bool oauth_server_use_request_body_,
+    bool flat_namespaces_,
     DB::ContextPtr context_)
-    : RestCatalog(warehouse_, base_url_, auth_scope_, oauth_server_uri_, oauth_server_use_request_body_, context_)
+    : RestCatalog(warehouse_, base_url_, auth_scope_, oauth_server_uri_, oauth_server_use_request_body_, flat_namespaces_, context_)
 {
     CatalogState initial_state;
     if (!catalog_credential_.empty())
@@ -976,7 +988,7 @@ BigLakeCatalog::BigLakeCatalog(
     const std::string & google_adc_quota_project_id_,
     DB::ContextPtr context_,
     bool allow_server_credentials_in_user_queries_)
-    : RestCatalog(warehouse_, base_url_, "", "", false, context_)
+    : RestCatalog(warehouse_, base_url_, "", "", false, /* flat_namespaces */false, context_)
     , google_project_id(google_project_id_)
     , google_service_account(google_service_account_)
     , google_metadata_service(google_metadata_service_)
@@ -1186,6 +1198,8 @@ DB::ReadWriteBufferFromHTTPPtr RestCatalog::createReadBuffer(
     {
         auto result_headers = auth_headers ? *auth_headers : getAuthHeaders(catalog_state, update_token);
         std::move(headers.begin(), headers.end(), std::back_inserter(result_headers));
+        /// The auth headers may carry a token from the OAuth server or values from the database settings.
+        context->getGlobalContext()->getHTTPHeaderFilter().checkAndNormalizeHeaders(result_headers);
 
         return DB::BuilderRWBufferFromHTTP(url)
             .withConnectionGroup(DB::HTTPConnectionGroupType::HTTP)
@@ -1321,7 +1335,8 @@ void RestCatalog::getNamespacesRecursive(
         if (func)
             func(current_namespace);
 
-        getNamespacesRecursive(current_namespace, result, stop_condition, func);
+        if (!hasFlatNamespaces())
+            getNamespacesRecursive(current_namespace, result, stop_condition, func);
     }
 }
 
@@ -1343,9 +1358,12 @@ Poco::URI::QueryParameters RestCatalog::createParentNamespaceParams(const std::s
 
 bool RestCatalog::hasFlatNamespaces() const
 {
-    /// Catalogs whose namespaces are single-level and which ignore the `parent` filter when listing
-    /// namespaces. For these, sub-namespace listing is skipped (see `parseNamespaces`) so that an echo
-    /// of the parent is not turned into a fake child, which would otherwise recurse without bound.
+    /// Catalogs whose namespaces are single-level and which ignore or reject the `parent` filter when
+    /// listing namespaces. For these, sub-namespace listing is skipped so that an echo of the parent is
+    /// not turned into a fake child, which would otherwise recurse without bound.
+    if (flat_namespaces)
+        return true;
+
     const auto type = getCatalogType();
     return type == DB::DatabaseDataLakeCatalogType::ICEBERG_BIGLAKE
         || type == DB::DatabaseDataLakeCatalogType::ICEBERG_DELTA_SHARING
@@ -1416,12 +1434,21 @@ RestCatalog::Namespaces RestCatalog::listChildNamespaces(const std::string & bas
             "Received error while fetching list of namespaces from iceberg catalog `{}`. ",
             warehouse);
 
-        if (e.code() == Poco::Net::HTTPResponse::HTTPStatus::HTTP_NOT_FOUND)
+        if (!base_namespace.empty() && e.getHTTPStatus() == Poco::Net::HTTPResponse::HTTPStatus::HTTP_NOT_FOUND)
             message += "Namespace provided in the `parent` query parameter is not found. ";
 
+        if (!base_namespace.empty()
+            && (e.getHTTPStatus() == Poco::Net::HTTPResponse::HTTPStatus::HTTP_BAD_REQUEST
+                || e.getHTTPStatus() == Poco::Net::HTTPResponse::HTTPStatus::HTTP_NOT_IMPLEMENTED))
+            message += fmt::format(
+                "The catalog refused to list sub-namespaces of `{}`. If it supports only single-level "
+                "namespaces, recreate the database with `SETTINGS flat_namespaces = 1` so that only "
+                "top-level namespaces are listed. ",
+                base_namespace);
+
         message += fmt::format(
-            "Code: {}, status: {}, message: {}",
-            e.code(), e.getHTTPStatus(), e.displayText());
+            "Code: {}, HTTP status: {}, message: {}",
+            e.code(), static_cast<int>(e.getHTTPStatus()), e.displayText());
 
         throw DB::Exception(DB::ErrorCodes::DATALAKE_DATABASE_ERROR, "{}", message);
     }
@@ -1754,7 +1781,7 @@ bool RestCatalog::getTableMetadataImpl(
     return true;
 }
 
-void RestCatalog::sendRequest(const CatalogState & catalog_state, const String & endpoint, Poco::JSON::Object::Ptr request_body, const String & method, bool ignore_result) const
+String RestCatalog::sendRequest(const CatalogState & catalog_state, const String & endpoint, Poco::JSON::Object::Ptr request_body, const String & method, bool ignore_result, bool allow_retries) const
 {
     std::ostringstream oss;  // STYLE_CHECK_ALLOW_STD_STRING_STREAM
     if (request_body)
@@ -1768,6 +1795,7 @@ void RestCatalog::sendRequest(const CatalogState & catalog_state, const String &
     headers.emplace_back("X-Iceberg-Access-Delegation", "vended-credentials");
 
     const auto & context = getContext();
+    context->getGlobalContext()->getHTTPHeaderFilter().checkAndNormalizeHeaders(headers);
 
     DB::ReadWriteBufferFromHTTP::OutStreamCallback out_stream_callback;
     if (!body_str.empty())
@@ -1781,10 +1809,14 @@ void RestCatalog::sendRequest(const CatalogState & catalog_state, const String &
     /// enable_url_encoding=false to allow using tables with encoded sequences in names like 'foo%2Fbar'
     Poco::URI url(endpoint, /* enable_url_encoding */ false);
 
+    auto read_settings = context->getReadSettings();
+    if (!allow_retries)
+        read_settings.http_settings.max_tries = 1;
+
     auto wb = DB::BuilderRWBufferFromHTTP(url)
         .withConnectionGroup(DB::HTTPConnectionGroupType::HTTP)
         .withMethod(method)
-        .withSettings(context->getReadSettings())
+        .withSettings(read_settings)
         .withTimeouts(DB::ConnectionTimeouts::getHTTPTimeouts(context->getSettingsRef(), context->getServerSettings()))
         .withHostFilter(&context->getRemoteHostFilter())
         .withHeaders(headers)
@@ -1800,6 +1832,7 @@ void RestCatalog::sendRequest(const CatalogState & catalog_state, const String &
         readJSONObjectPossiblyInvalid(response_str, *wb);
     else
         wb->ignoreAll();
+    return response_str;
 }
 
 void RestCatalog::createNamespaceIfNotExists(const String & namespace_name, const String & location) const
@@ -1812,7 +1845,7 @@ void RestCatalog::createNamespaceIfNotExists(const String & namespace_name, cons
         = (base_url / state_snapshot->config.prefix / NAMESPACES_ENDPOINT / encodeNamespaceForURI(namespace_name)).generic_string();
     try
     {
-        sendRequest(*state_snapshot, check_endpoint, /* request_body */ nullptr, Poco::Net::HTTPRequest::HTTP_GET, /* ignore_result */ true);
+        sendRequest(*state_snapshot, check_endpoint, /* request_body */ nullptr, Poco::Net::HTTPRequest::HTTP_GET, /* ignore_result */ true, /* allow_retries */ true);
         return;
     }
     catch (const DB::HTTPException & e)
@@ -1837,7 +1870,7 @@ void RestCatalog::createNamespaceIfNotExists(const String & namespace_name, cons
 
     try
     {
-        sendRequest(*state_snapshot, endpoint, request_body, Poco::Net::HTTPRequest::HTTP_POST, /* ignore_result */ false);
+        sendRequest(*state_snapshot, endpoint, request_body, Poco::Net::HTTPRequest::HTTP_POST, /* ignore_result */ false, /* allow_retries */ true);
     }
     catch (const DB::HTTPException & e)
     {
@@ -1881,7 +1914,7 @@ void RestCatalog::createTable(const String & namespace_name, const String & tabl
 
     try
     {
-        sendRequest(*state_snapshot, endpoint, request_body, Poco::Net::HTTPRequest::HTTP_POST, /* ignore_result */ false);
+        sendRequest(*state_snapshot, endpoint, request_body, Poco::Net::HTTPRequest::HTTP_POST, /* ignore_result */ false, /* allow_retries */ true);
     }
     catch (const DB::HTTPException & ex)
     {
@@ -1889,6 +1922,36 @@ void RestCatalog::createTable(const String & namespace_name, const String & tabl
     }
 }
 
+
+bool RestCatalog::isSnapshotCommitted(const CatalogState & catalog_state, const String & endpoint, const Poco::JSON::Object::Ptr & snapshot) const
+{
+    try
+    {
+        /// Load all snapshots directly from the catalog: another writer may already have advanced `main`.
+        const auto response = sendRequest(
+            catalog_state, endpoint, nullptr, Poco::Net::HTTPRequest::HTTP_GET, /* ignore_result */ false, /* allow_retries */ true);
+        Poco::JSON::Parser parser;
+        const auto object = parser.parse(response).extract<Poco::JSON::Object::Ptr>();
+        const auto metadata = object ? object->getObject("metadata") : nullptr;
+        const auto snapshots = metadata ? metadata->getArray("snapshots") : nullptr;
+        if (!snapshots)
+            return false;
+
+        for (size_t i = 0; i < snapshots->size(); ++i)
+        {
+            const auto committed = snapshots->getObject(static_cast<UInt32>(i));
+            if (committed && committed->getValue<Int64>("snapshot-id") == snapshot->getValue<Int64>("snapshot-id")
+                && committed->getValue<String>("manifest-list") == snapshot->getValue<String>("manifest-list"))
+                return true;
+        }
+    }
+    catch (...)
+    {
+        DB::tryLogCurrentException(log, "Cannot establish whether the Iceberg snapshot was committed");
+    }
+    /// Absence or a failed read cannot prove that the commit did not land.
+    return false;
+}
 
 bool RestCatalog::updateMetadata(const String & namespace_name, const String & table_name, const String & /*new_metadata_path*/, Poco::JSON::Object::Ptr new_snapshot) const
 {
@@ -1946,27 +2009,100 @@ bool RestCatalog::updateMetadata(const String & namespace_name, const String & t
         request_body->set("updates", updates);
     }
 
-    try
+    const auto http_settings = getContext()->getReadSettings().http_settings;
+    const size_t max_tries = std::max(size_t{1}, http_settings.max_tries);
+    size_t backoff_ms = http_settings.retry_initial_backoff_ms;
+    bool uncertain = false;
+    String error;
+    for (size_t attempt = 0; attempt < max_tries; ++attempt)
     {
-        sendRequest(*state_snapshot, endpoint, request_body, Poco::Net::HTTPRequest::HTTP_POST, /* ignore_result */ false);
-    }
-    catch (const DB::HTTPException & ex)
-    {
-        /// 409 Conflict: caller retries after re-reading the latest metadata tip.
-        if (ex.getHTTPStatus() == Poco::Net::HTTPResponse::HTTPStatus::HTTP_CONFLICT)
+        bool retry = false;
+        bool conflict = false;
+        bool rejected = false;
+        try
         {
-            LOG_DEBUG(log, "updateMetadata conflict for {}/{}: {}", namespace_name, table_name, ex.displayText());
-            return false;
+            if (attempt)
+            {
+                for (size_t remaining_ms = backoff_ms; remaining_ms;)
+                {
+                    /// The catalog context is global; check the executing query instead.
+                    DB::CurrentThread::checkIfNotCancelled();
+                    if (auto query_context = DB::CurrentThread::tryGetQueryContext())
+                        if (auto process = query_context->getProcessListElementSafe())
+                            process->checkTimeLimit();
+                    const size_t slice_ms = std::min(remaining_ms, size_t{100});
+                    sleepForMilliseconds(slice_ms);
+                    remaining_ms -= slice_ms;
+                }
+            }
+            /// Retry here so a later rejection cannot hide an earlier ambiguous attempt.
+            sendRequest(*state_snapshot, endpoint, request_body, Poco::Net::HTTPRequest::HTTP_POST, /* ignore_result */ false, /* allow_retries */ false);
+            return true;
         }
-        LOG_ERROR(log, "updateMetadata failed for {}/{}: {}", namespace_name, table_name, ex.displayText());
-        throw DB::Exception(
-            DB::ErrorCodes::DATALAKE_DATABASE_ERROR,
-            "Iceberg catalog commit failed for table {}.{}: {}",
-            namespace_name,
-            table_name,
-            ex.displayText());
+        catch (const DB::HTTPException & ex)
+        {
+            const auto status = ex.getHTTPStatus();
+            conflict = status == Poco::Net::HTTPResponse::HTTP_CONFLICT;
+            rejected = status == Poco::Net::HTTPResponse::HTTP_BAD_REQUEST
+                || status == Poco::Net::HTTPResponse::HTTP_UNAUTHORIZED
+                || status == Poco::Net::HTTPResponse::HTTP_FORBIDDEN
+                || status == Poco::Net::HTTPResponse::HTTP_NOT_FOUND
+                || status == Poco::Net::HTTPResponse::HTTP_UNPROCESSABLE_ENTITY;
+            retry = DB::isRetriableHTTPError(status);
+            error = ex.displayText();
+        }
+        catch (const DB::NetException & ex)
+        {
+            retry = true;
+            error = ex.displayText();
+        }
+        catch (const Poco::Net::NetException & ex)
+        {
+            retry = true;
+            error = ex.displayText();
+        }
+        catch (const Poco::TimeoutException & ex)
+        {
+            retry = true;
+            error = ex.displayText();
+        }
+        catch (...)
+        {
+            error = DB::getCurrentExceptionMessage(/* with_stacktrace */ false);
+        }
+
+        /// A replay may return `409` after our commit succeeded but its response was lost.
+        if ((!rejected || uncertain) && isSnapshotCommitted(*state_snapshot, endpoint, new_snapshot))
+            return true;
+
+        /// A rejection proves nothing about an earlier ambiguous attempt.
+        if (!uncertain)
+        {
+            if (conflict)
+            {
+                LOG_DEBUG(log, "updateMetadata conflict for {}/{}: {}", namespace_name, table_name, error);
+                return false;
+            }
+            if (rejected)
+                throw DB::Exception(
+                    DB::ErrorCodes::ICEBERG_COMMIT_REJECTED,
+                    "Iceberg catalog rejected commit for table {}.{}: {}",
+                    namespace_name, table_name, error);
+        }
+
+        /// A missing snapshot or a failed refresh cannot prove that the commit did not land.
+        uncertain = true;
+        if (!retry || attempt + 1 == max_tries)
+            break;
+
+        LOG_DEBUG(log, "Retrying Iceberg commit for {}.{} after attempt {}/{}: {}", namespace_name, table_name, attempt + 1, max_tries, error);
+        if (attempt)
+            backoff_ms = std::min(backoff_ms * 2, http_settings.retry_max_backoff_ms);
     }
-    return true;
+    throw DB::Exception(
+        DB::ErrorCodes::ICEBERG_COMMIT_STATE_UNKNOWN,
+        "Iceberg catalog commit outcome is unknown for table {}.{}, the data may have been committed: {}",
+        namespace_name, table_name, error);
 }
 
 bool RestCatalog::updateSchema(
@@ -2022,7 +2158,7 @@ bool RestCatalog::updateSchema(
 
     try
     {
-        sendRequest(*state_snapshot, endpoint, request_body, Poco::Net::HTTPRequest::HTTP_POST, /* ignore_result */ false);
+        sendRequest(*state_snapshot, endpoint, request_body, Poco::Net::HTTPRequest::HTTP_POST, /* ignore_result */ false, /* allow_retries */ true);
     }
     catch (const DB::HTTPException & ex)
     {
@@ -2040,7 +2176,7 @@ void RestCatalog::dropTable(const String & namespace_name, const String & table_
     Poco::JSON::Object::Ptr request_body = nullptr;
     try
     {
-        sendRequest(*state_snapshot, endpoint, request_body, Poco::Net::HTTPRequest::HTTP_DELETE, true);
+        sendRequest(*state_snapshot, endpoint, request_body, Poco::Net::HTTPRequest::HTTP_DELETE, /* ignore_result */ true, /* allow_retries */ true);
     }
     catch (const DB::HTTPException & ex)
     {

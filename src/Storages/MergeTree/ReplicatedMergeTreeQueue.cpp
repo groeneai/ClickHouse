@@ -305,7 +305,7 @@ bool ReplicatedMergeTreeQueue::isIntersectingWithDropReplaceIntent(
 
 bool ReplicatedMergeTreeQueue::isMergeOfPatchPartsBlocked(const LogEntry & entry, String & out_reason, std::unique_lock<SharedMutex> & /*state_mutex_lock*/) const
 {
-    if (entry.type != LogEntry::MERGE_PARTS || !storage.supportsLightweightUpdate())
+    if (entry.type != LogEntry::MERGE_PARTS || !storage.supportsPatchParts())
         return false;
 
     auto new_part_info = MergeTreePartInfo::fromPartName(entry.new_part_name, format_version);
@@ -336,7 +336,7 @@ bool ReplicatedMergeTreeQueue::isMergeOfPatchPartsBlocked(const LogEntry & entry
 
 bool ReplicatedMergeTreeQueue::isDropOfPatchPartBlocked(const LogEntry & entry, String & out_reason, std::unique_lock<SharedMutex> & /*state_mutex_lock*/) const
 {
-    if (entry.type != LogEntry::DROP_PART || !storage.supportsLightweightUpdate())
+    if (entry.type != LogEntry::DROP_PART || !storage.supportsPatchParts())
         return false;
 
     auto dropped_info = MergeTreePartInfo::fromPartName(entry.new_part_name, format_version);
@@ -370,7 +370,7 @@ bool ReplicatedMergeTreeQueue::havePendingPatchPartsForMutation(
     const CommittingBlocks & committing_blocks,
     std::unique_lock<SharedMutex> & /*state_mutex_lock*/) const
 {
-    if (entry.type != LogEntry::MUTATE_PART || !storage.supportsLightweightUpdate())
+    if (entry.type != LogEntry::MUTATE_PART || !storage.supportsPatchParts())
         return false;
 
     auto new_part_info = MergeTreePartInfo::fromPartName(entry.new_part_name, format_version);
@@ -2149,7 +2149,7 @@ ReplicatedMergeTreeQueue::SelectedEntryPtr ReplicatedMergeTreeQueue::selectEntry
     LogEntryPtr entry;
     CommittingBlocks committing_blocks;
 
-    if (storage.supportsLightweightUpdate())
+    if (storage.supportsPatchParts())
     {
         auto zookeeper = storage.getZooKeeper();
         std::optional<PartitionIdsHint> partition_ids_hint;
@@ -2381,7 +2381,7 @@ MutationCommands ReplicatedMergeTreeQueue::MutationsSnapshot::getOnFlyMutationCo
     return result;
 }
 
-NameSet ReplicatedMergeTreeQueue::MutationsSnapshot::getAllUpdatedColumns() const
+NameSet ReplicatedMergeTreeQueue::MutationsSnapshot::getColumnsChangedOnFly() const
 {
     NameSet res = getColumnsUpdatedInPatches();
     if (!hasDataMutations() && !hasAlterMutations())
@@ -2390,10 +2390,7 @@ NameSet ReplicatedMergeTreeQueue::MutationsSnapshot::getAllUpdatedColumns() cons
     for (const auto & [partition_id, mutations] : mutations_by_partition)
     {
         for (const auto & [version, entry] : mutations)
-        {
-            auto names = entry->commands.getAllUpdatedColumns();
-            std::move(names.begin(), names.end(), std::inserter(res, res.end()));
-        }
+            addColumnsChangedOnFly(entry->commands, res);
     }
     return res;
 }

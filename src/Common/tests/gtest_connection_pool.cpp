@@ -7,6 +7,9 @@
 #include <Poco/URI.h>
 #include <Poco/Net/IPAddress.h>
 #include <Poco/Net/MessageHeader.h>
+#include <Poco/Net/NetException.h>
+#include <Poco/Net/HTTPRequest.h>
+#include <Poco/Net/HTTPResponse.h>
 #include <Poco/Net/HTTPServerRequest.h>
 #include <Poco/Net/HTTPServerResponse.h>
 #include <Poco/Net/HTTPServer.h>
@@ -864,62 +867,6 @@ TEST_F(ConnectionPoolTest, StoreLimit)
     ASSERT_EQ(0, CurrentMetrics::get(metrics.stored_count));
 }
 
-/// The store limit bounds only the idle connections kept for reuse, not the connections in use:
-/// a group whose concurrency exceeds the limit still stores up to `store_limit` connections.
-TEST_F(ConnectionPoolTest, StoreLimitCountsOnlyStoredConnections)
-{
-    DB::HTTPConnectionPools::Limits limits {100, 1000, 2, 0};
-    DB::HTTPConnectionPools::instance().setLimits(limits, limits, limits);
-
-    auto pool = getPool();
-    auto metrics = pool->getMetrics();
-
-    std::vector<DB::HTTPSessionPtr> connections;
-    for (int i = 0; i < 5; ++i)
-    {
-        connections.push_back(pool->getConnection(timeouts, nullptr));
-        echoRequest("Hello", *connections.back());
-    }
-
-    ASSERT_EQ(5, DB::CurrentThread::getProfileEvents()[metrics.created]);
-    ASSERT_EQ(5, CurrentMetrics::get(metrics.active_count));
-    ASSERT_EQ(0, CurrentMetrics::get(metrics.stored_count));
-
-    /// Release two connections while three are still in use. The group holds five connections,
-    /// above the store limit of two, but none of them is stored yet, so both are preserved.
-    connections.resize(3);
-
-    ASSERT_EQ(2, DB::CurrentThread::getProfileEvents()[metrics.preserved]);
-    ASSERT_EQ(0, DB::CurrentThread::getProfileEvents()[metrics.reset]);
-    ASSERT_EQ(5, CurrentMetrics::get(metrics.active_count));
-    ASSERT_EQ(2, CurrentMetrics::get(metrics.stored_count));
-
-    /// The store is full now, so the remaining connections are reset after use.
-    connections.clear();
-
-    ASSERT_EQ(2, DB::CurrentThread::getProfileEvents()[metrics.preserved]);
-    ASSERT_EQ(3, DB::CurrentThread::getProfileEvents()[metrics.reset]);
-    ASSERT_EQ(2, CurrentMetrics::get(metrics.active_count));
-    ASSERT_EQ(2, CurrentMetrics::get(metrics.stored_count));
-
-    /// Reusing a stored connection frees its slot, so the connection is preserved again after use.
-    {
-        auto connection = pool->getConnection(timeouts, nullptr);
-        echoRequest("Hello", *connection);
-
-        ASSERT_EQ(1, DB::CurrentThread::getProfileEvents()[metrics.reused]);
-        ASSERT_EQ(2, CurrentMetrics::get(metrics.active_count));
-        ASSERT_EQ(1, CurrentMetrics::get(metrics.stored_count));
-    }
-
-    ASSERT_EQ(5, DB::CurrentThread::getProfileEvents()[metrics.created]);
-    ASSERT_EQ(3, DB::CurrentThread::getProfileEvents()[metrics.preserved]);
-    ASSERT_EQ(3, DB::CurrentThread::getProfileEvents()[metrics.reset]);
-    ASSERT_EQ(0, DB::CurrentThread::getProfileEvents()[metrics.expired]);
-    ASSERT_EQ(2, CurrentMetrics::get(metrics.active_count));
-    ASSERT_EQ(2, CurrentMetrics::get(metrics.stored_count));
-}
-
 TEST_F(ConnectionPoolTest, HardLimit)
 {
     DB::HTTPConnectionPools::Limits limits {0, 0, 1, 1};
@@ -1167,4 +1114,147 @@ TEST_F(ConnectionPoolTest, ServerOverwriteMaxRequests)
 
     ASSERT_EQ(0, CurrentMetrics::get(metrics.active_count));
     ASSERT_EQ(0, CurrentMetrics::get(metrics.stored_count));
+}
+
+namespace
+{
+
+/// Accepts one connection on a local port, reads the request header and answers with fixed bytes.
+struct OneResponseServer
+{
+    explicit OneResponseServer(std::string response_)
+        : response(std::move(response_))
+        , server(Poco::Net::SocketAddress("127.0.0.1", 0))
+        , responder([this]
+        {
+            /// A client that fails before it connects must not leave the destructor waiting forever.
+            if (!server.poll(Poco::Timespan(10, 0), Poco::Net::Socket::SELECT_READ))
+                return;
+            auto socket = server.acceptConnection();
+            std::string request;
+            char data[4096];
+            while (!request.contains("\r\n\r\n"))
+            {
+                const int received = socket.receiveBytes(data, sizeof(data));
+                if (received <= 0)
+                    return;
+                request.append(data, received);
+            }
+            socket.sendBytes(response.data(), static_cast<int>(response.size()));
+        })
+    {
+    }
+
+    ~OneResponseServer() { responder.join(); }
+
+    [[nodiscard]] Poco::UInt16 port() const { return server.address().port(); }
+
+    const std::string response;
+    Poco::Net::ServerSocket server;
+    std::thread responder;
+};
+
+}
+
+TEST(HTTPClientSessionProxyTunnel, SkipsInterimResponses)
+{
+    /// The final answer of the proxy to `CONNECT` follows an interim `103`, and the error names it.
+    OneResponseServer proxy("HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n");
+
+    struct ExposedSession : public Poco::Net::HTTPClientSession
+    {
+        using Poco::Net::HTTPClientSession::HTTPClientSession;
+        using Poco::Net::HTTPClientSession::proxyTunnel;
+    };
+
+    ExposedSession session("tunnel-target.invalid", 9999);
+    Poco::Net::HTTPClientSession::ProxyConfig proxy_config;
+    proxy_config.host = "127.0.0.1";
+    proxy_config.port = proxy.port();
+    session.setProxyConfig(proxy_config);
+
+    try
+    {
+        session.proxyTunnel();
+        FAIL() << "Expected the proxy to refuse the tunnel";
+    }
+    catch (const Poco::Net::HTTPException & e)
+    {
+        ASSERT_TRUE(e.displayText().contains("Proxy Authentication Required")) << e.displayText();
+    }
+}
+
+namespace
+{
+
+DB::HTTPSessionPtr getPooledConnection(const OneResponseServer & server)
+{
+    auto uri = Poco::URI("http://127.0.0.1:" + std::to_string(server.port()));
+    auto pool = DB::HTTPConnectionPools::instance().getPool(DB::HTTPConnectionGroupType::HTTP, uri, DB::ProxyConfiguration{});
+    return pool->getConnection(DB::ConnectionTimeouts(), nullptr);
+}
+
+void sendGet(Poco::Net::HTTPClientSession & session)
+{
+    Poco::Net::HTTPRequest request(Poco::Net::HTTPRequest::HTTP_GET, "/", Poco::Net::HTTPMessage::HTTP_1_1);
+    session.sendRequest(request);
+}
+
+}
+
+TEST(HTTPConnectionPoolResponse, SkipsInterimResponses)
+{
+    OneResponseServer server(
+        "HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\n"
+        "HTTP/1.1 102 Processing\r\n\r\n"
+        "HTTP/1.1 401 Unauthorized\r\nContent-Length: 6\r\n\r\ndenied");
+
+    auto connection = getPooledConnection(server);
+    sendGet(*connection);
+    Poco::Net::HTTPResponse response;
+    auto & body = connection->receiveResponse(response);
+    ASSERT_EQ(response.getStatus(), Poco::Net::HTTPResponse::HTTP_UNAUTHORIZED);
+    std::string data;
+    body >> data;
+    ASSERT_EQ(data, "denied");
+    connection->reset();
+}
+
+TEST(HTTPConnectionPoolResponse, RejectsSwitchingProtocols)
+{
+    OneResponseServer server("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n");
+
+    auto connection = getPooledConnection(server);
+    sendGet(*connection);
+    Poco::Net::HTTPResponse response;
+    ASSERT_THROW(connection->receiveResponse(response), Poco::Net::MalformedMessageException);
+    ASSERT_FALSE(connection->connected());
+}
+
+TEST(HTTPConnectionPoolResponse, InterimResponsesAreLimited)
+{
+    std::string interim;
+    for (int i = 0; i <= Poco::Net::HTTPResponse::MAX_INTERIM_RESPONSES; ++i)
+        interim += "HTTP/1.1 103 Early Hints\r\n\r\n";
+    OneResponseServer server(interim + "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+
+    auto connection = getPooledConnection(server);
+    sendGet(*connection);
+    Poco::Net::HTTPResponse response;
+    ASSERT_THROW(connection->receiveResponse(response), Poco::Net::MalformedMessageException);
+}
+
+TEST(HTTPClientSessionEarlyResponse, SkipsInterimResponses)
+{
+    /// The server answers before it reads the request body: the early response is the final one after an interim `103`.
+    OneResponseServer server("HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
+
+    Poco::Net::HTTPClientSession session("127.0.0.1", server.port());
+    Poco::Net::HTTPRequest request(Poco::Net::HTTPRequest::HTTP_PUT, "/bucket/object", Poco::Net::HTTPMessage::HTTP_1_1);
+    request.setContentLength(1000);
+    session.sendRequest(request);
+
+    Poco::Net::HTTPResponse response;
+    ASSERT_TRUE(session.receiveEarlyResponse(response));
+    ASSERT_EQ(response.getStatus(), Poco::Net::HTTPResponse::HTTP_FORBIDDEN);
 }

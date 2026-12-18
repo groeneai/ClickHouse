@@ -325,16 +325,6 @@ private:
             return total_bytes;
         }
 
-        size_t mysqlDayOfMonthSpacePadded(char * dest, Time source, UInt64, UInt32, const DateLUTImpl & timezone)
-        {
-            auto day = ToDayOfMonthImpl::execute(source, timezone);
-            if (day < 10)
-                dest[1] = '0' + day;
-            else
-                writeNumber2(dest, day);
-            return 2;
-        }
-
         size_t mysqlISO8601Date(char * dest, Time source, const DateLUTImpl & timezone)
         {
             writeNumber4(dest, ToYearImpl::execute(source, timezone));
@@ -352,7 +342,12 @@ private:
         {
             auto day = ToDayOfMonthImpl::execute(source, timezone);
             if (day < 10)
+            {
+                /// The space has to be written here: the result is filled with the template in advance
+                /// only if all formatters of the format have a fixed width.
+                dest[0] = ' ';
                 dest[1] = '0' + day;
+            }
             else
                 writeNumber2(dest, day);
             return 2;
@@ -2141,7 +2136,7 @@ SELECT formatDateTime(toDateTime64('2010-01-04 12:34:56.123456', 7), '%f')
         )",
         R"(
 ┌─formatDateTime(toDateTime64('2010-01-04 12:34:56.123456', 7), '%f')─┐
-│ 123456                                                              │
+│ 1234560                                                             │
 └─────────────────────────────────────────────────────────────────────┘
         )"},
         {"Format with timezone", R"(
@@ -2202,7 +2197,7 @@ SELECT fromUnixTimestamp(423543535)
         )",
         R"(
 ┌─fromUnixTimestamp(423543535)─┐
-│          1983-06-04 02:58:55 │
+│          1983-06-04 10:58:55 │
 └──────────────────────────────┘
         )"},
         {"Convert Unix timestamp with format", R"(
@@ -2210,7 +2205,7 @@ SELECT fromUnixTimestamp(1234334543, '%Y-%m-%d %R:%S') AS DateTime
         )",
         R"(
 ┌─DateTime────────────┐
-│ 2009-02-11 06:42:23 │
+│ 2009-02-11 14:42:23 │
 └─────────────────────┘
         )"}
     };

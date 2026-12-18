@@ -27,6 +27,13 @@ void ASTColumnsTransformerList::formatImpl(WriteBuffer & ostr, const FormatSetti
     }
 }
 
+bool ASTColumnsApplyTransformer::hasSecretParts() const
+{
+    return (parameters && parameters->hasSecretParts())
+        || (lambda && lambda->hasSecretParts())
+        || childrenHaveSecretParts();
+}
+
 void ASTColumnsApplyTransformer::formatImpl(WriteBuffer & ostr, const FormatSettings & settings, FormatState & state, FormatStateStacked frame) const
 {
     ostr << "APPLY" << " ";
@@ -84,14 +91,11 @@ void ASTColumnsApplyTransformer::updateTreeHashImpl(SipHash & hash_state, bool i
 {
     hash_state.update(func_name.size());
     hash_state.update(func_name);
-    /// `parameters` and `lambda` are not children, so `updateTreeHash` is needed to reach their own
-    /// subtrees; `updateTreeHashImpl` alone stops at the node itself, and the arguments of
-    /// `APPLY quantile(0.5)` live below it.
     if (parameters)
-        parameters->updateTreeHash(hash_state, ignore_aliases);
+        parameters->updateTreeHashImpl(hash_state, ignore_aliases);
 
     if (lambda)
-        lambda->updateTreeHash(hash_state, ignore_aliases);
+        lambda->updateTreeHashImpl(hash_state, ignore_aliases);
 
     hash_state.update(lambda_arg.size());
     hash_state.update(lambda_arg);

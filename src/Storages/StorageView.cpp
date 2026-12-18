@@ -234,9 +234,6 @@ StoragePtr tryGetTrivialViewUnderlyingStorage(const ASTPtr & inner_query, Contex
     /// limit per shard under the pushdown instead of once globally on the normal path, changing the
     /// result. The WITH TOTALS/ROLLUP/CUBE/GROUPING SETS modifiers are likewise aggregation markers,
     /// and limitByLength()/limitByOffset() carry the N/OFFSET of a LIMIT BY — all rejected fail-close.
-    /// A `LIMIT [n] AFTER/UNTIL` range is applied once on the initiator on the normal path
-    /// (StorageDistributed::getOptimizedQueryProcessingStage keeps the default stage for it), whereas
-    /// the pushdown would apply it on every shard to that shard's rows, so it is rejected as well.
     ///
     /// ORDER BY ALL differs: the parser populates orderBy() with a placeholder `all` element in
     /// addition to setting order_by_all, so the orderBy() check above already rejects it (ORDER BY ALL
@@ -251,10 +248,9 @@ StoragePtr tryGetTrivialViewUnderlyingStorage(const ASTPtr & inner_query, Contex
         || select->having() || select->qualify()
         || select->orderBy() || select->order_by_all
         || select->limitLength() || select->limitOffset()
-        || select->limitAfter() || select->limitUntil()
         || select->limitBy() || select->limit_by_all
         || select->limitByLength() || select->limitByOffset()
-        || select->distinct || select->arrayJoinExpressionList().first
+        || select->distinct
         || select->settings())
     {
         return nullptr;
@@ -288,6 +284,7 @@ StoragePtr tryGetTrivialViewUnderlyingStorage(const ASTPtr & inner_query, Contex
     }
 
     const auto * tables = select->tables().get();
+    /// Every JOIN and ARRAY JOIN clause is a separate element of this list.
     if (!tables || tables->children.size() != 1)
     {
         return nullptr;
@@ -354,11 +351,11 @@ ContextPtr getViewContext(ContextPtr context, const StorageSnapshotPtr & storage
 
 }
 
-VirtualColumnsDescription StorageView::createVirtuals()
+VirtualColumnsDescription StorageView::createVirtuals(VirtualsMaterializationPlace place)
 {
     VirtualColumnsDescription desc;
-    desc.addEphemeral("_table", std::make_shared<DataTypeLowCardinality>(std::make_shared<DataTypeString>()), "", VirtualsMaterializationPlace::Plan);
-    desc.addEphemeral("_database", std::make_shared<DataTypeLowCardinality>(std::make_shared<DataTypeString>()), "", VirtualsMaterializationPlace::Plan);
+    desc.addEphemeral("_table", std::make_shared<DataTypeLowCardinality>(std::make_shared<DataTypeString>()), "", place);
+    desc.addEphemeral("_database", std::make_shared<DataTypeLowCardinality>(std::make_shared<DataTypeString>()), "", place);
     return desc;
 }
 
@@ -367,8 +364,10 @@ StorageView::StorageView(
     const ASTCreateQuery & query,
     const ColumnsDescription & columns_,
     const String & comment,
-    bool is_parameterized_view_)
+    bool is_parameterized_view_,
+    bool converts_query_result_to_columns_)
     : StorageWithCommonVirtualColumns(table_id_)
+    , converts_query_result_to_columns(converts_query_result_to_columns_)
 {
     StorageInMemoryMetadata storage_metadata;
     if (!is_parameterized_view_)
@@ -385,7 +384,14 @@ StorageView::StorageView(
         storage_metadata.setSQLSecurity(query.sql_security->as<ASTSQLSecurity &>());
 
     if (storage_metadata.sql_security_type == SQLSecurityType::DEFINER)
+    {
+        if (!storage_metadata.definer)
+            throw Exception(ErrorCodes::INCORRECT_QUERY,
+                "Cannot resolve DEFINER = CURRENT_USER of {} {} without a current user. "
+                "If the definer is a user named `CURRENT_USER`, quote it in the stored definition",
+                getName(), table_id_.getNameForLogs());
         DefinerDependencies::instance().addDependency(*storage_metadata.definer, table_id_);
+    }
 
     if (!query.select)
         throw Exception(ErrorCodes::INCORRECT_QUERY, "SELECT query is not specified for {}", getName());
@@ -398,7 +404,8 @@ StorageView::StorageView(
 
     is_parameterized_view = is_parameterized_view_ || query.isParameterizedView();
     storage_metadata.setSelectQuery(description);
-    storage_metadata.setVirtuals(createVirtuals());
+    storage_metadata.setVirtuals(createVirtuals(
+        converts_query_result_to_columns ? VirtualsMaterializationPlace::Reader : VirtualsMaterializationPlace::Plan));
     setInMemoryMetadata(storage_metadata);
 }
 
@@ -459,7 +466,6 @@ StoragePtr StorageView::getUnderlyingMergeTreeStorageForParallelReplicas(const C
                         || query_node.hasLimitByLimit() || query_node.hasLimitByOffset()
                         || query_node.hasLimitBy()
                         || query_node.hasLimit() || query_node.hasOffset()
-                        || query_node.hasLimitAfter() || query_node.hasLimitUntil()
                         || hasWindowFunctionNodes(query_node.getProjectionNode()))
                         return nullptr;
 
@@ -561,18 +567,33 @@ void StorageView::readImpl(
 
     auto options = SelectQueryOptions(QueryProcessingStage::Complete, 0, false, query_info.settings_limit_offset_done);
 
+    /// `_table` and `_database` are the columns of the query of these names if it has them, and otherwise the names of the
+    /// table and of its database, which are added below (see `converts_query_result_to_columns`).
+    Names query_column_names = column_names;
+    if (converts_query_result_to_columns
+        && std::ranges::any_of(column_names, [](const String & name) { return name == "_table" || name == "_database"; }))
+    {
+        auto view_context = getViewContext(context, storage_snapshot, this);
+        const auto query_header = context->getSettingsRef()[Setting::allow_experimental_analyzer]
+            ? InterpreterSelectQueryAnalyzer::getSampleBlock(current_inner_query, view_context, options)
+            : InterpreterSelectWithUnionQuery::getSampleBlock(current_inner_query, view_context);
+        std::erase_if(
+            query_column_names,
+            [&](const String & name) { return (name == "_table" || name == "_database") && !query_header->has(name); });
+    }
+
     if (context->getSettingsRef()[Setting::allow_experimental_analyzer])
     {
         auto view_context = getViewContext(context, storage_snapshot, this);
         InterpreterSelectQueryAnalyzer interpreter(
-            current_inner_query, view_context, options, column_names, query_info.filter_actions_dag.get());
+            current_inner_query, view_context, options, query_column_names, query_info.filter_actions_dag.get());
         interpreter.addStorageLimits(*query_info.storage_limits);
         query_plan = std::move(interpreter).extractQueryPlan();
     }
     else
     {
         auto view_context = getViewContext(context, storage_snapshot, this);
-        InterpreterSelectWithUnionQuery interpreter(current_inner_query, view_context, options, column_names);
+        InterpreterSelectWithUnionQuery interpreter(current_inner_query, view_context, options, query_column_names);
         interpreter.addStorageLimits(*query_info.storage_limits);
         interpreter.buildQueryPlan(query_plan);
 
@@ -588,10 +609,38 @@ void StorageView::readImpl(
 
     /// And also convert to expected structure.
     const auto & expected_header = storage_snapshot->getSampleBlockForColumns(column_names);
+
+    /// A virtual column, or a declared column of its name, that the query does not return is the name of the table or of its
+    /// database (see `converts_query_result_to_columns`).
+    if (converts_query_result_to_columns)
+    {
+        const auto & result_header = *query_plan.getCurrentHeader();
+        ActionsDAG add_names(result_header.getColumnsWithTypeAndName());
+        bool added = false;
+        const auto table_id = getStorageID();
+        for (const auto & [column_name, value] : {std::pair<String, String>{"_table", table_id.table_name}, {"_database", table_id.database_name}})
+        {
+            if (!expected_header.has(column_name) || result_header.has(column_name))
+            {
+                continue;
+            }
+            auto type = std::make_shared<DataTypeString>();
+            const auto & node = add_names.addColumn(type->createColumnConst(0, value), type, column_name);
+            add_names.getOutputs().push_back(&node);
+            added = true;
+        }
+        if (added)
+        {
+            auto step = std::make_unique<ExpressionStep>(query_plan.getCurrentHeader(), std::move(add_names));
+            step->setStepDescription("Add the names of the table and of its database that the query of the view does not return");
+            query_plan.addStep(std::move(step));
+        }
+    }
     const auto & header = query_plan.getCurrentHeader();
 
     const auto * select_with_union = current_inner_query->as<ASTSelectWithUnionQuery>();
-    if (select_with_union && hasJoin(*select_with_union) && changedNullabilityOneWay(*header, expected_header))
+    if (!converts_query_result_to_columns && select_with_union && hasJoin(*select_with_union)
+        && changedNullabilityOneWay(*header, expected_header))
     {
         throw DB::Exception(ErrorCodes::INCORRECT_QUERY,
                             "Query from view {} returned Nullable column having not Nullable type in structure. "
@@ -628,7 +677,6 @@ void StorageView::alter(
     auto table_id = getStorageID();
     auto metadata_snapshot = getInMemoryMetadataPtr(context, false);
     StorageInMemoryMetadata new_metadata = *metadata_snapshot;
-    const StorageInMemoryMetadata & old_metadata = *metadata_snapshot;
     params.apply(new_metadata, context);
 
     DatabaseCatalog::instance()
@@ -636,11 +684,10 @@ void StorageView::alter(
         ->alterTable(context, table_id, new_metadata, /*validate_new_create_query=*/true);
 
     auto & instance = DefinerDependencies::instance();
-    if (old_metadata.sql_security_type == SQLSecurityType::DEFINER)
-        instance.removeDependencies(table_id);
-
     if (new_metadata.sql_security_type == SQLSecurityType::DEFINER)
         instance.addDependency(*new_metadata.definer, table_id);
+    else
+        instance.removeDependencies(table_id);
 
     setInMemoryMetadata(new_metadata);
 }
@@ -778,6 +825,9 @@ ContextPtr StorageView::getViewSubqueryContext(ContextPtr context, const Storage
     view_settings[Setting::max_result_bytes] = 0;
     view_settings[Setting::extremes] = false;
     view_context->setSettings(view_settings);
+    /// The inlined view body is the inner query of the view, just like in `getViewContext`:
+    /// e.g. it must read the table itself, not the inserted block of a materialized view.
+    view_context->setIsViewInnerQuery(true);
     return view_context;
 }
 

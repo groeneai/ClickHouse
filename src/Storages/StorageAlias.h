@@ -5,6 +5,7 @@
 #include <Interpreters/DatabaseCatalog.h>
 #include <Access/Common/AccessType.h>
 #include <optional>
+#include <vector>
 
 namespace DB
 {
@@ -35,6 +36,10 @@ public:
 
     bool readsFromOtherTables() const override { return true; }
 
+    /// An `Alias` has no data of its own, so a bulk `TRUNCATE ALL TABLES` must skip it.
+    /// Only the bulk paths consult this; an explicit `TRUNCATE TABLE <alias>` still truncates the target.
+    bool supportsTruncate() const override { return false; }
+
     /// Get the target storage this alias points to
     StoragePtr getTargetTable(std::optional<TargetAccess> access_check = std::nullopt) const;
     StoragePtr tryGetTargetTable() const { return DatabaseCatalog::instance().tryGetTable(StorageID(target_database, target_table), getContext()); }
@@ -42,6 +47,16 @@ public:
     /// Returns whether the current user has the specified access to the target table or column.
     /// An empty `column_name` represents table-level access.
     bool isTargetTableGranted(ContextPtr query_context, AccessType access_type, const String & column_name) const;
+
+    /// Throws `ACCESS_DENIED` if `storage` is an `Alias` and `access_type` is not granted on its target,
+    /// since its metadata is its target's. Covers the alias's own target only, like `isTargetTableGranted`.
+    /// Does nothing for any other storage.
+    static void checkTargetGrantedIfAlias(
+        const StoragePtr & storage, const ContextPtr & query_context, AccessType access_type, const StorageID & table_id);
+
+    /// Returns the database and table names of every table this alias resolves through, in order, i.e. the whole
+    /// chain when the target is itself an Alias. The chain stops at a cycle or at a target that does not exist.
+    std::vector<std::pair<String, String>> getTargetChain() const;
 
     /// Read from target table
     void read(
@@ -64,7 +79,7 @@ public:
     /// Distributed write to target table
     std::optional<QueryPipeline> distributedWrite(const ASTInsertQuery & query, ContextPtr local_context) override;
 
-    void checkAlterIsPossible(const AlterCommands & commands, ContextPtr local_context) const override { getTargetTable()->checkAlterIsPossible(commands, local_context); }
+    void checkAlterIsPossible(const AlterCommands & commands, ContextPtr local_context) const override;
 
     /// Alter target table
     void alter(
@@ -157,6 +172,11 @@ public:
     {
         auto target = tryGetTargetTable();
         return target && target->supportsOptimizationToTupleElementSubcolumns();
+    }
+    bool hasBucketedMapSerialization() const override
+    {
+        auto target = tryGetTargetTable();
+        return target && target->hasBucketedMapSerialization();
     }
     bool supportsParallelInsert() const override
     {
@@ -279,14 +299,7 @@ public:
 
     ColumnSizeByName getColumnSizes() const override { auto target = tryGetTargetTable(); return target ? target->getColumnSizes() : ColumnSizeByName{}; }
     ColumnSizeByName getColumnSizes(const Names & columns, bool calculate_subcolumn_sizes) const override { auto target = tryGetTargetTable(); return target ? target->getColumnSizes(columns, calculate_subcolumn_sizes) : ColumnSizeByName{}; }
-    std::optional<ColumnSizeByName> tryGetColumnSizes() const override
-    {
-        auto target = tryGetTargetTable();
-        if (!target)
-            return std::nullopt;
-
-        return target->getColumnSizes();
-    }
+    std::optional<ColumnSizeByName> tryGetColumnSizes(const ContextPtr & query_context) const override;
 
     IndexSizeByName getSecondaryIndexSizes() const override { auto target = tryGetTargetTable(); return target ? target->getSecondaryIndexSizes() : IndexSizeByName{}; }
 

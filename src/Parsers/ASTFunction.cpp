@@ -842,7 +842,7 @@ void ASTFunction::formatImplWithoutAlias(WriteBuffer & ostr, const FormatSetting
                         /// would cause inconsistent formatting when re-parsed, because the parser's fast path
                         /// creates ASTLiteral (size=1, no parens) while ASTFunction has size>1.
                         const auto * left_func = arguments->children[0]->as<ASTFunction>();
-                        bool left_needs_parens = arguments->children[0]->size() > 1
+                        bool left_needs_parens = !arguments->children[0]->children.empty()
                             && !(left_func && (left_func->name == "array" || left_func->name == "tuple"));
 
                         if (left_needs_parens)
@@ -1032,14 +1032,6 @@ void ASTFunction::formatImplWithoutAlias(WriteBuffer & ostr, const FormatSetting
 
             if (!settings.show_secrets)
             {
-                /// An argument with a partially masked replacement (e.g. a presigned S3 URL whose
-                /// credential parameters are hidden but whose host and path are kept).
-                if (auto replaced = secret_arguments.replaced_arguments.find(i); replaced != secret_arguments.replaced_arguments.end())
-                {
-                    ostr << replaced->second;
-                    continue;
-                }
-
                 /// A nested secret map like `headers(..)` / `extra_credentials(..)` has its values
                 /// hidden but its keys kept. Checked before the secret-span branch below because such a
                 /// map can itself fall inside a named span, where it must not be formatted as `key = ...`.
@@ -1077,6 +1069,15 @@ void ASTFunction::formatImplWithoutAlias(WriteBuffer & ostr, const FormatSetting
                         ostr << " = ";
                     }
                     ostr << "'[HIDDEN]'";
+                    continue;
+                }
+
+                /// An argument with a partially masked replacement (e.g. a presigned S3 URL whose
+                /// credential parameters are hidden but whose host and path are kept). Checked after the
+                /// individual masks, so an argument a fail-closed rule hides whole is not partially shown.
+                if (auto replaced = secret_arguments.replaced_arguments.find(i); replaced != secret_arguments.replaced_arguments.end())
+                {
+                    ostr << replaced->second;
                     continue;
                 }
 

@@ -1,5 +1,6 @@
 #include <Columns/IColumn.h>
 #include <Core/Settings.h>
+#include <Interpreters/ActionsDAG.h>
 #include <Interpreters/Context.h>
 #include <Interpreters/InterpreterSelectQueryAnalyzer.h>
 #include <Interpreters/InterpreterSelectWithUnionQuery.h>
@@ -11,6 +12,7 @@
 #include <Processors/Executors/PullingPipelineExecutor.h>
 #include <Processors/ISource.h>
 #include <Processors/QueryPlan/BuildQueryPipelineSettings.h>
+#include <Processors/QueryPlan/ExpressionStep.h>
 #include <Processors/QueryPlan/Optimizations/QueryPlanOptimizationSettings.h>
 #include <Processors/QueryPlan/QueryPlan.h>
 #include <Processors/QueryPlan/ReadFromLoopStep.h>
@@ -72,7 +74,9 @@ namespace
 
         if (context->getSettingsRef()[Setting::allow_experimental_analyzer])
         {
-            InterpreterSelectQueryAnalyzer interpreter(select_ast, context, options, column_names);
+            /// The analyzer substitutes the inserted block of a materialized view for its source table only when given it.
+            InterpreterSelectQueryAnalyzer interpreter(
+                select_ast, context, options, context->isViewInnerQuery() ? nullptr : context->getViewSource(), column_names);
             if (query_info.storage_limits)
                 interpreter.addStorageLimits(*query_info.storage_limits);
             plan = std::move(interpreter).extractQueryPlan();
@@ -155,12 +159,24 @@ public:
 
         if (plan.isInitialized())
         {
+            /// The table is planned again on every pass, while the header of this source was fixed when the query was
+            /// planned. The structure can differ by now: a table function infers it from its data on every pass, and
+            /// a table can be altered between the passes. Convert the columns to the types of the header, as a view does
+            /// for its query, so that a chunk never has a column of another type than the header says.
+            auto convert_actions_dag = ActionsDAG::makeConvertingActions(
+                plan.getCurrentHeader()->getColumnsWithTypeAndName(),
+                getPort().getHeader().getColumnsWithTypeAndName(),
+                ActionsDAG::MatchColumnsMode::Position,
+                context);
+            auto converting = std::make_unique<ExpressionStep>(plan.getCurrentHeader(), std::move(convert_actions_dag));
+            converting->setStepDescription("Convert the looped table to the structure of the source");
+            plan.addStep(std::move(converting));
+
             auto builder = plan.buildQueryPipeline(QueryPlanOptimizationSettings(context), BuildQueryPipelineSettings(context));
             QueryPlanResourceHolder resources;
             auto pipe = QueryPipelineBuilder::getPipe(std::move(*builder), resources);
             query_pipeline = QueryPipeline(std::move(pipe));
             query_pipeline.addResources(std::move(resources));
-            query_pipeline.disableProfileEventUpdate();
             executor = std::make_unique<PullingPipelineExecutor>(query_pipeline);
         }
         loop = true;

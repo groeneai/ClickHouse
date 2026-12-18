@@ -3,7 +3,10 @@
 #include <algorithm>
 #include <array>
 #include <optional>
+#include <Access/AccessControl.h>
+#include <Access/Authentication.h>
 #include <Access/Common/AccessFlags.h>
+#include <Access/User.h>
 #include <Core/MySQL/Authentication.h>
 #include <Core/MySQL/PacketsConnection.h>
 #include <Core/MySQL/PacketsGeneric.h>
@@ -34,6 +37,7 @@
 #include <Parsers/TokenIterator.h>
 #include <Server/TCPServer.h>
 #include <Storages/IStorage.h>
+#include <Storages/StorageAlias.h>
 #include <base/scope_guard.h>
 #include <Common/CurrentThread.h>
 #include <Common/FieldVisitorToString.h>
@@ -633,6 +637,8 @@ void MySQLHandler::run()
         {
             log->log(exc);
             packet_endpoint->sendPacket(ERRPacket(exc.code(), mysql_error_code, exc.message()));
+            /// The session can be incomplete, so close the connection, as MySQL does after an error in the connection phase.
+            return;
         }
 
         OKPacket ok_packet(0, handshake_response.capability_flags, 0, 0, 0);
@@ -763,16 +769,19 @@ void MySQLHandler::authenticate(const String & user_name, const String & auth_pl
 {
     try
     {
-        const auto user_authentication_types = session->getAuthenticationTypesOrLogInFailure(user_name);
+        /// Logs a login failure and throws if there is no such user.
+        session->getAuthenticationTypesOrLogInFailure(user_name);
 
-        for (const auto user_authentication_type : user_authentication_types)
+        /// For compatibility with the JavaScript MySQL client, the `mysql_native_password` plugin (Native41) is used
+        /// when it can fully authenticate the user. Otherwise the `sha256_password` plugin is used: it transmits the
+        /// actual password string, which is then checked via the `BasicCredentials` path, the same as for the native
+        /// and HTTP protocols. See `Authentication::mysqlNative41CannotVerify`.
+        /// The user can be altered while the client is answering, so this choice is only a hint: `IAccessStorage::authenticateImpl`
+        /// re-checks it against the snapshot of the user it authenticates with and rejects Native41 credentials if needed.
+        const auto user = session->globalContext()->getAccessControl().read<User>(user_name);
+        if (std::ranges::any_of(user->authentication_methods, DB::Authentication::mysqlNative41CannotVerify))
         {
-            // For compatibility with JavaScript MySQL client, Native41 authentication plugin is used when possible
-            // (if password is specified using double SHA1). Otherwise, SHA256 plugin is used.
-            if (user_authentication_type == DB::AuthenticationType::SHA256_PASSWORD)
-            {
-                authPluginSSL();
-            }
+            authPluginSSL();
         }
 
         std::optional<String> auth_response = auth_plugin_name == auth_plugin->getName() ? std::make_optional<String>(initial_auth_response) : std::nullopt;
@@ -812,6 +821,7 @@ void MySQLHandler::comFieldList(ReadBuffer & payload)
     /// Check before getTable() so this command does not become a table-existence oracle.
     session_context->checkAccess(AccessType::SHOW_COLUMNS, database, packet.table);
     StoragePtr table_ptr = DatabaseCatalog::instance().getTable({database, packet.table}, session_context);
+    StorageAlias::checkTargetGrantedIfAlias(table_ptr, session_context, AccessType::SHOW_COLUMNS, StorageID{database, packet.table});
     auto metadata_snapshot = table_ptr->getInMemoryMetadataPtr(session_context, false);
     for (const NameAndTypePair & column : metadata_snapshot->getColumns().getAll())
     {

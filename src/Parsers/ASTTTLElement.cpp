@@ -1,4 +1,3 @@
-#include <Common/SipHash.h>
 #include <Common/quoteString.h>
 #include <Parsers/ASTTTLElement.h>
 #include <Parsers/ASTAssignment.h>
@@ -9,6 +8,8 @@
 
 #include <Poco/JSON/Array.h>
 
+#include <algorithm>
+
 
 namespace DB
 {
@@ -17,6 +18,15 @@ namespace ErrorCodes
 {
     extern const int BAD_ARGUMENTS;
     extern const int LOGICAL_ERROR;
+}
+
+bool ASTTTLElement::hasSecretParts() const
+{
+    auto has_secret_parts = [](const ASTPtr & ast) { return ast->hasSecretParts(); };
+    return std::ranges::any_of(group_by_key, has_secret_parts)
+        || std::ranges::any_of(group_by_assignments, has_secret_parts)
+        || (recompression_codec && recompression_codec->hasSecretParts())
+        || childrenHaveSecretParts();
 }
 
 ASTPtr ASTTTLElement::clone() const
@@ -33,37 +43,8 @@ ASTPtr ASTTTLElement::clone() const
         expr = expr->clone();
     for (auto & expr : clone->group_by_assignments)
         expr = expr->clone();
-    /// Not a child either, so the copy constructor left it shared with the source.
-    if (clone->recompression_codec)
-        clone->recompression_codec = clone->recompression_codec->clone();
 
     return clone;
-}
-
-void ASTTTLElement::updateTreeHashImpl(SipHash & hash_state, bool ignore_aliases) const
-{
-    static_assert(sizeof(void *) != 8 || sizeof(*this) == 120, "If members were added to ASTTTLElement, hash them here unless they are purely cosmetic.");
-    hash_state.update(mode);
-    hash_state.update(destination_type);
-    hash_state.update(destination_name.size());
-    hash_state.update(destination_name);
-    hash_state.update(if_exists);
-
-    /// `group_by_key`, `group_by_assignments` and `recompression_codec` are not stored
-    /// in `children`, so the generic tree walk does not reach them.
-    hash_state.update(group_by_key.size());
-    for (const auto & expr : group_by_key)
-        expr->updateTreeHash(hash_state, ignore_aliases);
-
-    hash_state.update(group_by_assignments.size());
-    for (const auto & expr : group_by_assignments)
-        expr->updateTreeHash(hash_state, ignore_aliases);
-
-    hash_state.update(recompression_codec != nullptr);
-    if (recompression_codec)
-        recompression_codec->updateTreeHash(hash_state, ignore_aliases);
-
-    IAST::updateTreeHashImpl(hash_state, ignore_aliases);
 }
 
 void ASTTTLElement::writeJSON(WriteBuffer & out) const

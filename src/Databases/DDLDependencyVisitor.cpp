@@ -9,6 +9,7 @@
 #include <Interpreters/InDepthNodeVisitor.h>
 #include <Interpreters/evaluateConstantExpression.h>
 #include <Interpreters/getClusterName.h>
+#include <Storages/Distributed/parseRemoteFunctionArguments.h>
 #include <Storages/StorageMaterializedView.h>
 #include <Parsers/ASTCreateQuery.h>
 #include <Parsers/ASTFunction.h>
@@ -125,7 +126,7 @@ namespace
                             mv_to_dependency->uuid = target.inner_uuid;
                         }
                     }
-                    else if (target.kind == ViewTarget::Kind::Inner)
+                    else if (target.kind == ViewTarget::Kind::Inner && !create.is_window_view)
                     {
                         mv_to_dependency = StorageID{table_name.database, target.table_id.getQualifiedName().table, target.inner_uuid};
                         mv_to_dependency->table_name = StorageMaterializedView::generateInnerTableName(mv_to_dependency.value());
@@ -319,9 +320,10 @@ namespace
             }
             else if (functionIsInOrGlobalInOperator(function.name))
             {
-                /// x IN table_name.
+                /// x IN table_name. A literal, as in x IN ('db.table'), is a set of values, not a table name.
                 /// We set evaluate=false here because we don't want to evaluate a subquery in "x IN subquery".
-                addQualifiedNameFromArgument(function, 1, /* evaluate= */ false);
+                if (function.arguments && function.arguments->children.size() > 1 && !function.arguments->children[1]->as<ASTLiteral>())
+                    addQualifiedNameFromArgument(function, 1, /* evaluate= */ false);
             }
             else if (function.name == "dictionary")
             {
@@ -383,10 +385,14 @@ namespace
 
             if (has_local_replicas && !table_function)
             {
-                /// We set `apply_current_database=false` here because if this argument is an identifier without dot,
-                /// then it's not the name of a table within the current database, it's the name of a database, and
-                /// the name of a table will be in the following argument.
-                auto maybe_qualified_name = tryGetQualifiedNameFromArgument(function, 1, /* evaluate= */ true, /* apply_current_database= */ false);
+                /// Read the argument as the engine does: an identifier is its full name, parsed like a string. A name
+                /// without a dot is a database, not a table of the current database: the table is the next argument.
+                auto argument = tryGetStringFromArgument(function, 1);
+                if (!argument)
+                    return;
+                const auto * literal = args[1]->as<ASTLiteral>();
+                const bool is_string_literal = literal && literal->value.getType() == Field::Types::String && !argument->empty();
+                auto maybe_qualified_name = tryParseRemoteDatabaseArgument(*argument, is_string_literal);
                 if (!maybe_qualified_name)
                     return;
                 auto & qualified_name = *maybe_qualified_name;
@@ -437,7 +443,8 @@ namespace
                 /// We're just searching for dependencies here, it's not safe to execute subqueries now.
                 /// Use copy of the global_context and set current database, because expressions can contain currentDatabase() function.
                 ContextMutablePtr global_context_copy = Context::createCopy(global_context);
-                global_context_copy->setCurrentDatabase(current_database);
+                if (!current_database.empty())
+                    global_context_copy->setCurrentDatabase(current_database);
                 auto evaluated = evaluateConstantExpressionOrIdentifierAsLiteral(arg, global_context_copy);
                 const auto * literal = evaluated->as<ASTLiteral>();
                 if (!literal || (literal->value.getType() != Field::Types::String))

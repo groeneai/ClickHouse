@@ -36,12 +36,12 @@
 #include <Processors/Executors/PullingPipelineExecutor.h>
 #include <Processors/Executors/PushingPipelineExecutor.h>
 #include <Processors/Executors/CompletedPipelineExecutor.h>
+#include <Processors/Executors/PipelineExecutor.h>
 #include <Processors/Formats/IInputFormat.h>
 #include <Processors/Formats/IOutputFormat.h>
 #include <Processors/Sinks/SinkToStorage.h>
 #include <Processors/Sinks/EmptySink.h>
 #include <QueryPipeline/QueryPipelineBuilder.h>
-#include <QueryPipeline/QueryPipeline.h>
 #include <Server/IServer.h>
 #include <Storages/IStorage.h>
 #include <Poco/FileStream.h>
@@ -94,6 +94,8 @@ namespace Setting
 
 namespace ServerSetting
 {
+    extern const ServerSettingsUInt64 handshake_timeout_milliseconds;
+    extern const ServerSettingsInt32 max_connections;
     extern const ServerSettingsString default_session_user;
 }
 
@@ -108,6 +110,7 @@ namespace ErrorCodes
     extern const int NO_DATA_TO_INSERT;
     extern const int SUPPORT_IS_DISABLED;
     extern const int BAD_REQUEST_PARAMETER;
+    extern const int TIMEOUT_EXCEEDED;
 }
 
 namespace
@@ -310,6 +313,20 @@ namespace
         }
     };
 
+    /// A protobuf map has no order, so `profile` goes first for its constraints to bind the other settings.
+    SettingsChanges settingsChangesFromMap(const google::protobuf::Map<std::string, std::string> & map)
+    {
+        SettingsChanges changes;
+        for (const auto & [key, value] : map)
+        {
+            if (key == "profile")
+                changes.insert(changes.begin(), {key, value});
+            else
+                changes.push_back({key, value});
+        }
+        return changes;
+    }
+
     /// Gets session's timeout from query info or from the server config.
     std::chrono::steady_clock::duration getSessionTimeout(const GRPCQueryInfo & query_info, const Poco::Util::AbstractConfiguration & config)
     {
@@ -405,7 +422,12 @@ namespace
             bool ipv6 = uri_encoded_peer.starts_with(ipv6_prefix);
 
             if (!ipv4 && !ipv6)
+            {
+                /// gRPC clears the peer of a call it has cancelled, for example when the call's deadline expired.
+                if (uri_encoded_peer.empty())
+                    throw Exception(ErrorCodes::NETWORK_ERROR, "Cannot get the address of the client: the call was cancelled");
                 throw Exception(ErrorCodes::LOGICAL_ERROR, "Expected ipv4 or ipv6 protocol in peer address, got {}", uri_encoded_peer);
+            }
 
             auto prefix = ipv4 ? ipv4_prefix : ipv6_prefix;
             auto family = ipv4 ? Poco::Net::AddressFamily::Family::IPv4 : Poco::Net::AddressFamily::Family::IPv6;
@@ -708,6 +730,21 @@ namespace
             changed.wait(lock, [this, wanted_value]() { return value == wanted_value; });
         }
 
+        /// Like `wait`, but at most `timeout_ms` milliseconds. Returns false on timeout.
+        bool waitForMilliseconds(bool wanted_value, UInt64 timeout_ms) const
+        {
+            Stopwatch watch;
+            std::unique_lock lock{mutex};
+            for (UInt64 elapsed_ms = 0; elapsed_ms < timeout_ms; elapsed_ms = watch.elapsedMilliseconds())
+            {
+                /// Waited in slices of at most an hour, so that a huge timeout cannot overflow `wait_for`.
+                auto slice = std::chrono::milliseconds(std::min<UInt64>(timeout_ms - elapsed_ms, 3600 * 1000));
+                if (changed.wait_for(lock, slice, [this, wanted_value]() { return value == wanted_value; }))
+                    return true;
+            }
+            return value == wanted_value;
+        }
+
     private:
         bool value;
         mutable std::mutex mutex;
@@ -743,6 +780,7 @@ namespace
         void close();
 
         void readQueryInfo();
+        void waitForInitialQueryInfo();
         void throwIfFailedToReadQueryInfo();
         bool isQueryCancelled();
 
@@ -791,6 +829,7 @@ namespace
         GRPCResult result;
 
         bool initial_query_info_read = false;
+        bool authenticated = false;
         bool finalize = false;
         bool responder_finished = false;
         bool cancelled = false;
@@ -847,7 +886,16 @@ namespace
             }
             on_finish_call_callback();
         };
-        call_thread = ThreadFromGlobalPool(runner_function);
+        try
+        {
+            call_thread = ThreadFromGlobalPool(runner_function);
+        }
+        catch (...)
+        {
+            /// Nothing else would finish the call for the client.
+            responder->cancel();
+            throw;
+        }
     }
 
     void Call::run()
@@ -916,6 +964,7 @@ namespace
         }
 
         session->authenticate(user, password, user_address);
+        authenticated = true;
         session->setQuotaClientKey(quota_key);
 
         ClientInfo client_info = session->getClientInfo();
@@ -945,12 +994,7 @@ namespace
 
         query_context = session->makeQueryContext(std::move(client_info));
 
-        /// Prepare settings.
-        SettingsChanges settings_changes;
-        for (const auto & [key, value] : query_info.settings())
-        {
-            settings_changes.push_back({key, value});
-        }
+        auto settings_changes = settingsChangesFromMap(query_info.settings());
         query_context->checkSettingsConstraints(settings_changes, SettingSource::QUERY);
         query_context->applySettingsChanges(settings_changes);
 
@@ -1277,9 +1321,7 @@ namespace
                     {
                         temp_context = Context::createCopy(query_context);
                         external_table_context = temp_context;
-                        SettingsChanges settings_changes;
-                        for (const auto & [key, value] : external_table.settings())
-                            settings_changes.push_back({key, value});
+                        auto settings_changes = settingsChangesFromMap(external_table.settings());
                         external_table_context->checkSettingsConstraints(settings_changes, SettingSource::QUERY);
                         external_table_context->applySettingsChanges(settings_changes);
                     }
@@ -1311,12 +1353,8 @@ namespace
                         return std::make_shared<EmptySink>(header);
                     });
 
-                    auto external_table_pipeline = QueryPipelineBuilder::getPipeline(std::move(cur_pipeline));
-                    external_table_pipeline.setNumThreads(1);
-                    external_table_pipeline.setConcurrencyControl(false);
-                    external_table_pipeline.disableReadProgress();
-                    CompletedPipelineExecutor executor(external_table_pipeline);
-                    executor.execute();
+                    auto executor = cur_pipeline.execute();
+                    executor->execute(1, false);
                 }
             }
 
@@ -1608,7 +1646,10 @@ namespace
             if (reading_query_info.get())
             {
                 Stopwatch client_writing_watch;
-                reading_query_info.wait(false);
+                if (!initial_query_info_read)
+                    waitForInitialQueryInfo();
+                else
+                    reading_query_info.wait(false);
                 waited_for_client_writing += client_writing_watch.elapsedNanoseconds();
             }
             throwIfFailedToReadQueryInfo();
@@ -1631,6 +1672,28 @@ namespace
             /// so another call of readQueryInfo() in the future will probably be able to take it.
             start_reading();
         }
+    }
+
+    void Call::waitForInitialQueryInfo()
+    {
+        /// A client that has not authenticated must not hold the call's thread longer than a handshake.
+        const UInt64 timeout_ms = iserver.context()->getServerSettings()[ServerSetting::handshake_timeout_milliseconds];
+        if (timeout_ms == 0)
+        {
+            reading_query_info.wait(false);
+            return;
+        }
+
+        if (reading_query_info.waitForMilliseconds(false, timeout_ms))
+            return;
+
+        /// The pending read completes with `ok = false`. Nothing more is written to the cancelled call.
+        responder->cancel();
+        reading_query_info.wait(false);
+        responder_finished = true;
+        throw Exception(ErrorCodes::TIMEOUT_EXCEEDED,
+            "Handshake timeout exceeded ({} milliseconds): the initial QueryInfo was not received, see the `handshake_timeout_milliseconds` server setting",
+            timeout_ms);
     }
 
     void Call::throwIfFailedToReadQueryInfo()
@@ -1879,6 +1942,13 @@ namespace
         if (send_final_message)
         {
             /// Wait until the result is actually sent.
+            /// A client that has not authenticated must not hold the call's thread by not taking its error.
+            const UInt64 timeout_ms = authenticated ? 0 : iserver.context()->getServerSettings()[ServerSetting::handshake_timeout_milliseconds];
+            if (timeout_ms && !sending_result.waitForMilliseconds(false, timeout_ms))
+            {
+                /// The pending write completes with `ok = false`.
+                responder->cancel();
+            }
             sending_result.wait(false);
             waited_for_client_reading += client_reading_final_watch.elapsedNanoseconds();
             throwIfFailedToSendResult();
@@ -1908,7 +1978,12 @@ namespace
 class GRPCServer::Runner
 {
 public:
-    explicit Runner(GRPCServer & owner_) : owner(owner_), log(owner.log) {}
+    explicit Runner(GRPCServer & owner_)
+        : owner(owner_)
+        , log(owner.log)
+        , max_calls(static_cast<size_t>(std::max<Int32>(owner.iserver.context()->getServerSettings()[ServerSetting::max_connections], 1)))
+    {
+    }
 
     ~Runner()
     {
@@ -1966,6 +2041,8 @@ public:
         return current_calls.size();
     }
 
+    size_t getNumRefusedCalls() const { return num_refused_calls; }
+
 private:
     void startReceivingNewCalls()
     {
@@ -1996,10 +2073,30 @@ private:
         {
             /// Connection established and the responder has been started.
             /// So we pass this responder to a Call and make another responder for next connection.
+            /// Each call holds a thread of the global pool, also before the client authenticates.
+            if (current_calls.size() >= max_calls)
+            {
+                ++num_refused_calls;
+                responder->cancel();
+                LOG_WARNING(log, "Refusing call {}: {} calls are running, which is the `max_connections` limit",
+                    getCallName(call_type), current_calls.size());
+                return;
+            }
+
             auto new_call = std::make_unique<Call>(call_type, std::move(responder), owner.iserver, owner.log);
             auto * new_call_ptr = new_call.get();
             current_calls[new_call_ptr] = std::move(new_call);
-            new_call_ptr->start([this, new_call_ptr]() { onFinishCall(new_call_ptr); });
+            try
+            {
+                new_call_ptr->start([this, new_call_ptr]() { onFinishCall(new_call_ptr); });
+            }
+            catch (...)
+            {
+                /// An exception here would stop the queue thread, and with it every other call.
+                tryLogCurrentException(log, "Cannot start a call");
+                ++num_refused_calls;
+                current_calls.erase(new_call_ptr);
+            }
         }
     }
 
@@ -2062,6 +2159,8 @@ private:
     std::map<Call *, std::unique_ptr<Call>> current_calls;
     std::vector<std::unique_ptr<Call>> finished_calls;
     bool should_stop = false;
+    const size_t max_calls;
+    std::atomic<size_t> num_refused_calls = 0;
     mutable std::mutex mutex;
 };
 
@@ -2110,6 +2209,11 @@ void GRPCServer::stop()
 size_t GRPCServer::currentConnections() const
 {
     return runner->getNumCurrentCalls();
+}
+
+size_t GRPCServer::refusedConnections() const
+{
+    return runner->getNumRefusedCalls();
 }
 
 }

@@ -15,8 +15,11 @@
 #include <IO/Archives/hasRegisteredArchiveFileExtension.h>
 #include <Interpreters/Context.h>
 #include <Storages/ObjectStorage/Azure/Configuration.h>
+#include <TableFunctions/ITableFunction.h>
 
 #include <Poco/URI.h>
+
+#include <filesystem>
 
 #endif
 
@@ -44,8 +47,6 @@ namespace
         AzureBlobStorage::ConnectionParams connection_params;
         String blob_path;
         String archive_name;
-        /// `blob_path` before a trailing archive filename is stripped off it.
-        String blob_path_with_archive;
     };
 
     String removeFileNameFromURL(String & url)
@@ -178,7 +179,6 @@ namespace
                 "(storage account URL, container, path, account name, account key)");
         }
 
-        location.blob_path_with_archive = location.blob_path;
         if (hasRegisteredArchiveFileExtension(location.blob_path))
             location.archive_name = removeFileNameFromURL(location.blob_path);
         return location;
@@ -198,7 +198,12 @@ namespace
             return target;
         }
 
-        target.uri = resolveAzureBackupLocation(backup_info, context).blob_path_with_archive;
+        /// The key that is accessed: an archive is opened under the split-off `blob_path`.
+        const auto location = resolveAzureBackupLocation(backup_info, context);
+        target.uri = ITableFunction::getAzureURIForAccessCheck(
+            location.connection_params.getContainerURLWithoutSAS(),
+            location.archive_name.empty() ? location.blob_path
+                                          : String(std::filesystem::path(location.blob_path) / location.archive_name));
         return target;
     }
 
@@ -301,12 +306,11 @@ void registerBackupEngineAzureBlobStorage(BackupFactory & factory)
                 params.write_settings,
                 params.context);
 
-            auto snapshot_reader_creator = [&](const String & endpoint, const String & container_name)
+#if CLICKHOUSE_CLOUD
+            auto snapshot_reader_creator = [&](const String & endpoint, const String & blob_namespace)
             {
-                connection_params.endpoint.storage_account_url = endpoint;
-                connection_params.endpoint.container_name = container_name;
                 return std::make_shared<BackupReaderAzureBlobStorage>(
-                    connection_params,
+                    makeSnapshotSourceConnectionParams(connection_params, endpoint, blob_namespace),
                     "",
                     params.allow_azure_native_copy,
                     params.read_settings,
@@ -315,6 +319,9 @@ void registerBackupEngineAzureBlobStorage(BackupFactory & factory)
             };
 
             return std::make_unique<BackupImpl>(params, archive_params, reader, snapshot_reader_creator);
+#else
+            return std::make_unique<BackupImpl>(params, archive_params, reader);
+#endif
         }
 
         auto writer = std::make_shared<BackupWriterAzureBlobStorage>(

@@ -132,7 +132,7 @@ private:
             return Pipe(std::make_unique<NullSource>(std::make_shared<const Block>(header)));
         }
 
-        auto modified_context = Context::createCopy(file_log.filelog_context);
+        auto modified_context = configureContext(getContext());
 
         auto max_streams_number = std::min<UInt64>((*file_log.filelog_settings)[FileLogSetting::max_threads], file_log.file_infos.file_names.size());
 
@@ -760,6 +760,10 @@ bool StorageFileLog::streamToViews()
 
     auto new_context = Context::createCopy(filelog_context);
 
+    /// The files are consumed here without a user, so they must not be run as code: see `Context::areExpressionsInInputDataAllowed`.
+    /// A direct `SELECT` is another matter: it reads the files with the context of the query, with the access rights of its user.
+    new_context->forbidExpressionsInInputData();
+
     /// Create a fresh query context from filelog_context, discarding any caches attached to the previous context to
     /// ensure no stale state is reused.
     new_context->makeQueryContext();
@@ -883,11 +887,14 @@ void registerStorageFileLog(StorageFactory & factory)
         if (args_count != 2)
             throw Exception(ErrorCodes::NUMBER_OF_ARGUMENTS_DOESNT_MATCH, "Arguments size of StorageFileLog should be 2, path and format name");
 
-        auto path_ast = evaluateConstantExpressionAsLiteral(engine_args[0], args.getContext());
-        auto format_ast = evaluateConstantExpressionAsLiteral(engine_args[1], args.getContext());
+        /// The arguments are expressions of the user who creates the table, so they are evaluated with the context
+        /// of the query, and not with the global context, which is allowed everything: a scalar subquery in an
+        /// argument reads the tables with the grants of that user. The definition keeps the evaluated values.
+        engine_args[0] = evaluateConstantExpressionAsLiteral(engine_args[0], args.getLocalContext());
+        engine_args[1] = evaluateConstantExpressionAsLiteral(engine_args[1], args.getLocalContext());
 
-        auto path = checkAndGetLiteralArgument<String>(path_ast, "path");
-        auto format = checkAndGetLiteralArgument<String>(format_ast, "format");
+        auto path = checkAndGetLiteralArgument<String>(engine_args[0], "path");
+        auto format = checkAndGetLiteralArgument<String>(engine_args[1], "format");
 
         return std::make_shared<StorageFileLog>(
             args.table_id,
@@ -906,6 +913,7 @@ void registerStorageFileLog(StorageFactory & factory)
         creator_fn,
         StorageFactory::StorageFeatures{
             .supports_settings = true,
+            .source_access_type = AccessTypeObjects::Source::FILE,
             .has_builtin_setting_fn = FileLogSettings::hasBuiltin,
         },
         Documentation{
@@ -1009,14 +1017,6 @@ Additional virtual columns when `handle_error_mode='stream'`:
 - `_error` - Exception message happened during failed parsing. Data type: `Nullable(String)`.
 
 Note: `_raw_record` and `_error` virtual columns are filled only in case of exception during parsing, they are always `NULL` when message was parsed successfully.
-
-## Data durability {#data-durability}
-
-The `FileLog` engine records the offset it has consumed for a chunk before the insert that chunk belongs to has been committed, so an interrupted server can leave the recorded offset ahead of the data that reached the target table. On restart each log file resumes from the offset recorded in its metadata directory, so those rows are never re-read: they are lost with no error and `count()` is simply smaller. An ordinary process failure is enough to expose this, and it does not require a power loss, because the offset is recorded in a metadata file that is renamed into place while the target part is still being written.
-
-A loss of the OS page cache can additionally discard data that had already been written to the target table; examples are a device-level power loss and an unclean host or kernel reset. The metadata files holding the offsets are themselves written without an fsync of the file or of its directory, so they carry no durability guarantee of their own either.
-
-Unlike the message-broker engines, `FileLog` cannot be protected against this by making the target durable first. Because the offset is recorded from inside the reading pipeline, before the insert it belongs to has finished, setting `fsync_after_insert = 1` on the target `MergeTree` tables does not establish the inserted part as durable before the offset advances. Treat `FileLog` consumption as best-effort tailing of local files: where no rows may be lost, keep the source log files until the consumed data has been verified in the target, so that consumption can be repeated. Dropping and recreating the table discards the recorded offsets and re-reads the files from the beginning.
 )DOCS_MD",
             .syntax = "ENGINE = FileLog('path_to_logs', 'format') SETTINGS ...",
             .related = {"Kafka", "RabbitMQ", "NATS"}});

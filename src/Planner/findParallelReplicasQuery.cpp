@@ -29,6 +29,7 @@ namespace DB
 {
 namespace Setting
 {
+    extern const SettingsMap additional_table_filters;
     extern const SettingsBool parallel_replicas_allow_in_with_subquery;
     extern const SettingsBool parallel_replicas_for_non_replicated_merge_tree;
     extern const SettingsBool parallel_replicas_allow_materialized_views;
@@ -40,6 +41,31 @@ namespace ErrorCodes
 {
     extern const int LOGICAL_ERROR;
     extern const int UNSUPPORTED_METHOD;
+}
+
+bool queryTreeSetsAdditionalTableFilters(const IQueryTreeNode * query_tree_node)
+{
+    std::vector<const IQueryTreeNode *> nodes{query_tree_node};
+    while (!nodes.empty())
+    {
+        const auto * node = nodes.back();
+        nodes.pop_back();
+
+        ContextPtr node_context;
+        if (const auto * query_node = node->as<QueryNode>())
+            node_context = query_node->getContext();
+        else if (const auto * union_node = node->as<UnionNode>())
+            node_context = union_node->getContext();
+        if (node_context && !node_context->getSettingsRef()[Setting::additional_table_filters].value.empty())
+            return true;
+
+        for (const auto & child : node->getChildren())
+        {
+            if (child)
+                nodes.push_back(child.get());
+        }
+    }
+    return false;
 }
 
 bool isTableNodeEligibleForParallelReplicas(const TableNode & table_node, const StoragePtr & storage, const ContextPtr & context)
@@ -59,7 +85,7 @@ bool isTableNodeEligibleForParallelReplicas(const TableNode & table_node, const 
     return true;
 }
 
-static bool canUseTableForParallelReplicas(const TableNode & table_node, const ContextPtr & context)
+bool canUseTableForParallelReplicas(const TableNode & table_node, const ContextPtr & context)
 {
     const auto & settings = context->getSettingsRef();
     auto storage = table_node.getStorage();
@@ -73,7 +99,9 @@ static bool canUseTableForParallelReplicas(const TableNode & table_node, const C
             if (!underlying_storage)
                 return false;
 
-            return true;
+            /// The eligibility of the inner table node is checked while unwrapping, but the modifiers of
+            /// the outer node - a FINAL on the view itself - are only visible here.
+            return isTableNodeEligibleForParallelReplicas(table_node, underlying_storage, context);
         }
     }
 
@@ -162,7 +190,9 @@ static std::vector<const QueryNode *> getSupportingParallelReplicasQueries(const
                     query_tree_node = join_node.getLeftTableExpressionNode().get();
                 else if (join_kind == JoinKind::Right && join_strictness != JoinStrictness::RightAny
                     && supported_table_expression_types.contains(join_node.getLeftTableExpressionNode()->getNodeType()))
-                    query_tree_node = join_node.getLeftTableExpressionNode().get();
+                    /// For RIGHT JOIN the left side is materialized into a temporary table by
+                    /// buildQueryTreeForShard, so only the right side survives to be read with replicas.
+                    query_tree_node = join_node.getRightTableExpressionNode().get();
                 else
                     return {};
 
