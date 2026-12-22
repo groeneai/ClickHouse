@@ -34,7 +34,7 @@ CallsData::CallsData(std::optional<Duration> tickets_lifetime_, std::optional<Du
 {
 }
 
-std::shared_ptr<const TicketInfo> CallsData::createTicket(std::shared_ptr<const ArrowIPC::EncodedStream> table, const HandleOwner & owner)
+std::shared_ptr<const TicketInfo> CallsData::createTicket(std::shared_ptr<arrow::Table> arrow_table, const HandleOwner & owner)
 {
     String ticket = generateTicketName();
     LOG_DEBUG(log, "Creating ticket {}", ticket);
@@ -42,7 +42,7 @@ std::shared_ptr<const TicketInfo> CallsData::createTicket(std::shared_ptr<const 
     auto info = std::make_shared<TicketInfo>();
     info->ticket = ticket;
     info->expiration_time = expiration_time;
-    info->table = std::move(table);
+    info->arrow_table = arrow_table;
     info->owner = owner;
     std::lock_guard lock{mutex};
     bool inserted = tickets.try_emplace(ticket, info).second;  /// NOLINT(clang-analyzer-deadcode.DeadStores)
@@ -56,12 +56,12 @@ std::shared_ptr<const TicketInfo> CallsData::createTicket(std::shared_ptr<const 
     return info;
 }
 
-Result<std::shared_ptr<const TicketInfo>> CallsData::getTicketInfo(const String & ticket, const HandleOwner & owner) const
+arrow::Result<std::shared_ptr<const TicketInfo>> CallsData::getTicketInfo(const String & ticket, const HandleOwner & owner) const
 {
     std::lock_guard lock{mutex};
     auto it = tickets.find(ticket);
     if (it == tickets.end() || it->second->owner != owner)
-        return Status::KeyError("Ticket ", quoteString(ticket), " not found");
+        return arrow::Status::KeyError("Ticket ", quoteString(ticket), " not found");
     return it->second;
 }
 
@@ -152,7 +152,7 @@ void CallsData::eraseFlightDescriptorMapEntry(const String & flight_descriptor)
 }
 
 std::shared_ptr<const PollDescriptorInfo>
-CallsData::createPollDescriptorImpl(std::unique_ptr<PollSession> poll_session, std::shared_ptr<const PollDescriptorInfo> previous_info, const HandleOwner & owner, std::optional<arrow::flight::protocol::FlightDescriptor> flight_descriptor, std::optional<String> query_id)
+CallsData::createPollDescriptorImpl(std::unique_ptr<PollSession> poll_session, std::shared_ptr<const PollDescriptorInfo> previous_info, const HandleOwner & owner, std::optional<arrow::flight::FlightDescriptor> flight_descriptor, std::optional<String> query_id)
 {
     String poll_descriptor;
     std::lock_guard lock{mutex};
@@ -209,17 +209,17 @@ CallsData::createPollDescriptor(std::unique_ptr<PollSession> poll_session, std::
 }
 
 std::shared_ptr<const PollDescriptorInfo>
-CallsData::createPollDescriptor(std::unique_ptr<PollSession> poll_session, const arrow::flight::protocol::FlightDescriptor & flight_descriptor, const String & query_id, const HandleOwner & owner)
+CallsData::createPollDescriptor(std::unique_ptr<PollSession> poll_session, const arrow::flight::FlightDescriptor & flight_descriptor, const String & query_id, const HandleOwner & owner)
 {
     return createPollDescriptorImpl(std::move(poll_session), nullptr, owner, flight_descriptor, query_id);
 }
 
-Result<std::shared_ptr<const PollDescriptorInfo>> CallsData::getPollDescriptorInfo(const String & poll_descriptor, const HandleOwner & owner) const
+arrow::Result<std::shared_ptr<const PollDescriptorInfo>> CallsData::getPollDescriptorInfo(const String & poll_descriptor, const HandleOwner & owner) const
 {
     std::lock_guard lock{mutex};
     auto it = poll_descriptors.find(poll_descriptor);
     if (it == poll_descriptors.end() || it->second->owner != owner)
-        return Status::KeyError("Poll descriptor ", quoteString(poll_descriptor), " not found");
+        return arrow::Status::KeyError("Poll descriptor ", quoteString(poll_descriptor), " not found");
     return it->second;
 }
 
@@ -248,15 +248,15 @@ PollDescriptorWithExpirationTime CallsData::getPollDescriptorWithExpirationTime(
     return *it->second;
 }
 
-Status CallsData::extendPollDescriptorExpirationTime(const String & poll_descriptor, const HandleOwner & owner)
+arrow::Status CallsData::extendPollDescriptorExpirationTime(const String & poll_descriptor, const HandleOwner & owner)
 {
     if (!poll_descriptors_lifetime)
-        return Status::OK();
+        return arrow::Status::OK();
     auto current_time = now();
     std::lock_guard lock{mutex};
     auto it = poll_descriptors.find(poll_descriptor);
     if (it == poll_descriptors.end() || it->second->owner != owner)
-        return Status::KeyError("Poll descriptor ", quoteString(poll_descriptor), " not found");
+        return arrow::Status::KeyError("Poll descriptor ", quoteString(poll_descriptor), " not found");
     auto info = it->second;
     auto old_expiration_time = info->expiration_time;
     auto new_expiration_time = calculatePollDescriptorExpirationTime(current_time);
@@ -266,19 +266,19 @@ Status CallsData::extendPollDescriptorExpirationTime(const String & poll_descrip
     poll_descriptors_by_expiration_time.erase(std::make_pair(*old_expiration_time, poll_descriptor));
     poll_descriptors_by_expiration_time.emplace(*new_expiration_time, poll_descriptor);
     updateNextExpirationTime();
-    return Status::OK();
+    return arrow::Status::OK();
 }
 
-Result<std::unique_ptr<PollSession>> CallsData::startEvaluation(const String & poll_descriptor, const HandleOwner & owner)
+arrow::Result<std::unique_ptr<PollSession>> CallsData::startEvaluation(const String & poll_descriptor, const HandleOwner & owner)
 {
-    Result<std::unique_ptr<PollSession>> res;
+    arrow::Result<std::unique_ptr<PollSession>> res;
     std::unique_lock lock{mutex};
     evaluation_ended.wait(lock, [&]() TSA_REQUIRES(mutex)
     {
         auto it = poll_descriptors.find(poll_descriptor);
         if (it == poll_descriptors.end() || it->second->owner != owner)
         {
-            res = Status::KeyError("Poll descriptor ", quoteString(poll_descriptor), " not found");
+            res = arrow::Status::KeyError("Poll descriptor ", quoteString(poll_descriptor), " not found");
             return true;
         }
         auto info = it->second;
@@ -327,7 +327,7 @@ void CallsData::endEvaluation(const String & poll_descriptor, const std::optiona
     auto new_info = std::make_shared<PollDescriptorInfo>(*info);
     new_info->evaluating = false;
     new_info->evaluated = true;
-    new_info->status = Status::OK();
+    new_info->status = arrow::Status::OK();
     new_info->ticket = ticket;
     new_info->rows = rows;
     new_info->bytes = bytes;
@@ -345,7 +345,7 @@ void CallsData::endEvaluation(const String & poll_descriptor, const std::optiona
     evaluation_ended.notify_all();
 }
 
-void CallsData::endEvaluationWithError(const String & poll_descriptor, const Status & error_status)
+void CallsData::endEvaluationWithError(const String & poll_descriptor, const arrow::Status & error_status)
 {
     chassert(!error_status.ok());
     std::lock_guard lock{mutex};
@@ -552,7 +552,7 @@ String CallsData::generatePreparedStatementHandle()
     return PREPARED_STATEMENT_HANDLE_PREFIX + toString(UUIDHelpers::generateV4());
 }
 
-Result<String> CallsData::createPreparedStatement(PreparedStatementInfo info, const UUID & user_id, const String & session_id, std::optional<Duration> session_timeout)
+arrow::Result<String> CallsData::createPreparedStatement(PreparedStatementInfo info, const UUID & user_id, const String & session_id, std::optional<Duration> session_timeout)
 {
     String handle = generatePreparedStatementHandle();
     LOG_DEBUG(log, "Creating prepared statement {} for user {} ({})", handle, info.username, user_id);
@@ -569,7 +569,7 @@ Result<String> CallsData::createPreparedStatement(PreparedStatementInfo info, co
     {
         auto & by_user = prep_statements.get<ByUserID>();
         if (by_user.count(user_id) >= max_prepared_statements_per_user)
-            return Status::CapacityError(
+            return arrow::Status::CapacityError(
                 "Too many prepared statements for user ", shared_info->username,
                 " (limit: ", std::to_string(max_prepared_statements_per_user), ")");
     }
@@ -579,38 +579,41 @@ Result<String> CallsData::createPreparedStatement(PreparedStatementInfo info, co
     return handle;
 }
 
-Result<PreparedStatementInfo> CallsData::getPreparedStatement(const String & handle, const UUID & user_id) const
+arrow::Result<PreparedStatementInfo> CallsData::getPreparedStatement(const String & handle, const UUID & user_id) const
 {
     std::lock_guard lock{mutex};
     const auto & by_handle = prep_statements.get<ByHandle>();
     auto it = by_handle.find(handle);
     if (it == by_handle.end())
-        return Status::KeyError("Prepared statement handle not found");
+        return arrow::Status::KeyError("Prepared statement handle not found");
     if (it->user_id != user_id)
-        return Status::KeyError("Prepared statement handle not found");
+        return arrow::Status::KeyError("Prepared statement handle not found");
     return *it->info;
 }
 
-Status CallsData::bindParameters(const String & handle, const UUID & user_id, std::optional<Strings> params)
+arrow::Status CallsData::bindParameters(const String & handle, const UUID & user_id, std::shared_ptr<arrow::RecordBatch> params)
 {
     std::lock_guard lock{mutex};
     auto & by_handle = prep_statements.get<ByHandle>();
     auto it = by_handle.find(handle);
     if (it == by_handle.end())
-        return Status::KeyError("Prepared statement handle not found");
+        return arrow::Status::KeyError("Prepared statement handle not found");
     if (it->user_id != user_id)
-        return Status::KeyError("Prepared statement handle not found");
+        return arrow::Status::KeyError("Prepared statement handle not found");
 
     const auto & ps_info = it->info;
     size_t num_params = ps_info->numParams();
 
-    if (params && params->size() != num_params)
-        return Status::Invalid(
+    if (params && params->num_rows() > 1)
+        return arrow::Status::NotImplemented("Multiple parameter sets are not supported (got ", params->num_rows(), " rows)");
+
+    if (params && params->num_rows() > 0 && static_cast<size_t>(params->num_columns()) != num_params)
+        return arrow::Status::Invalid(
             "Parameter count mismatch: query has ", num_params,
-            " '?' placeholders but ", params->size(), " columns were bound");
+            " '?' placeholders but ", params->num_columns(), " columns were bound");
 
     it->info->bound_parameters = std::move(params);
-    return Status::OK();
+    return arrow::Status::OK();
 }
 
 void CallsData::closePreparedStatement(const String & handle, const UUID & user_id)
