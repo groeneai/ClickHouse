@@ -13,6 +13,7 @@ In our fork of librdkafka we have a few patches that are not yet merged to upstr
 - Fix lock-order-inversion in queue refcount operations - https://github.com/confluentinc/librdkafka/pull/5445 (https://github.com/ClickHouse/librdkafka/pull/15)
 - Fix lock-order-inversion in rd_kafka_q_concat0 and rd_kafka_q_prepend0 - https://github.com/confluentinc/librdkafka/pull/5446 (https://github.com/ClickHouse/librdkafka/pull/16)
 - Do not return NULL from rd_kafka_new while its threads run - https://github.com/confluentinc/librdkafka/pull/4112 (https://github.com/ClickHouse/librdkafka/pull/28)
+- Do not read a missing offsets list when OffsetFetch fails - https://github.com/confluentinc/librdkafka/issues/4789 (https://github.com/ClickHouse/librdkafka/commit/96297fcaa7d7fad0268cd2044491c1ffd46f7313)
 
 ## ClickHouse only fixes
 
