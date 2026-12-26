@@ -15,6 +15,7 @@ which is included in upstream 2.15.1 and was dropped together with its `Fix styl
 - Fix lock-order-inversion in queue refcount operations - https://github.com/confluentinc/librdkafka/pull/5445 (https://github.com/ClickHouse/librdkafka/pull/15)
 - Fix lock-order-inversion in rd_kafka_q_concat0 and rd_kafka_q_prepend0 - https://github.com/confluentinc/librdkafka/pull/5446 (https://github.com/ClickHouse/librdkafka/pull/16)
 - Do not return NULL from rd_kafka_new while its threads run - https://github.com/confluentinc/librdkafka/pull/4112 (https://github.com/ClickHouse/librdkafka/pull/28)
+- Do not read a missing offsets list when OffsetFetch fails - https://github.com/confluentinc/librdkafka/issues/4789 (https://github.com/ClickHouse/librdkafka/commit/fdc1562d7b6cd19b5982920e2b5a3845aefcc186)
 
 ## ClickHouse only fixes
 
