@@ -704,7 +704,9 @@ void MergeTreeRangeReader::ReadResult::optimize(const FilterWithCachedCount & cu
     /// Shrinking a tail ends the current delayed read and forces a fresh seek
     /// for the next granule, so it only pays off when enough rows are dropped
     /// to outweigh the extra seek and misaligned filesystem-cache segment.
-    if (2 * total_zero_rows_in_tails > filter.size())
+    /// A chain that cannot read incomplete granules (Compact parts) only has whole-granule tails,
+    /// and its reader seeks to each column of each granule anyway, so dropping one costs no seek.
+    if (2 * total_zero_rows_in_tails > filter.size() || (!can_read_incomplete_granules_ && total_zero_rows_in_tails > 0))
     {
         const NumRows rows_per_granule_previous = rows_per_granule;
         const size_t total_rows_per_granule_previous = total_rows_per_granule;
@@ -1717,7 +1719,8 @@ static ColumnPtr combineFilters(ColumnPtr first, ColumnPtr second)
     return mut_first;
 }
 
-void MergeTreeRangeReader::executePrewhereActionsAndFilterColumns(ReadResult & result, const Block & previous_header, bool is_last_reader) const
+void MergeTreeRangeReader::executePrewhereActionsAndFilterColumns(
+    ReadResult & result, const Block & previous_header, bool is_last_reader, bool & actions_failed) const
 {
     result.checkInternalConsistency();
 
@@ -1785,7 +1788,9 @@ void MergeTreeRangeReader::executePrewhereActionsAndFilterColumns(ReadResult & r
 
             LOG_TEST(log, "Executing prewhere actions on block: {}", block.dumpStructure());
 
+            actions_failed = true;
             prewhere_info->actions->execute(block);
+            actions_failed = false;
 
             if (!dummy_column.empty())
                 block.erase(dummy_column);
@@ -1836,12 +1841,10 @@ void MergeTreeRangeReader::executePrewhereActionsAndFilterColumns(ReadResult & r
             result.columns.erase(result.columns.begin() + filter_column_pos);
 
         FilterWithCachedCount current_filter(current_step_filter);
-        /// Null when predicate_statistics_sample_rate = 0 (default). countBytesInFilter()
-        /// is an O(rows) scan that the following optimize() does not otherwise need, so
-        /// keep it behind the guard.
-        if (performance_counters)
-            performance_counters->rows_passed_filter += current_filter.countBytesInFilter();
         result.optimize(current_filter, can_read_incomplete_granules, false);
+        /// Null when predicate_statistics_sample_rate = 0 (default). Counts the rows that passed all steps so far.
+        if (performance_counters)
+            performance_counters->rows_passed_filter += result.final_filter.present() ? result.final_filter.countBytesInFilter() : result.num_rows;
 
         if (prewhere_info->need_filter && !result.filterWasApplied())
         {

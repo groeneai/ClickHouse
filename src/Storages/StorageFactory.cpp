@@ -12,6 +12,7 @@
 #include <Common/Jemalloc.h>
 #include <Common/JemallocMergeTreeArena.h>
 #include <Common/StringUtils.h>
+#include <Common/logger_useful.h>
 #include <Core/Settings.h>
 #include <IO/WriteHelpers.h>
 #include <Interpreters/StorageID.h>
@@ -25,6 +26,7 @@ namespace DB
 namespace Setting
 {
     extern const SettingsBool log_queries;
+    extern const SettingsBool throw_on_unknown_storage_setting;
 }
 
 namespace ErrorCodes
@@ -73,11 +75,22 @@ void checkStorageSettingNames(const StorageFactory::Arguments & args)
     const auto & features = StorageFactory::instance().getStorageFeatures(args.engine_name);
     chassert(features.has_builtin_setting_fn != nullptr);
     const Settings & query_settings = local_context->getSettingsRef();
+    const bool throw_on_unknown = query_settings[Setting::throw_on_unknown_storage_setting];
     auto check = [&](std::string_view name)
     {
-        if (!features.has_builtin_setting_fn(name) && !query_settings.has(name))
+        if (features.has_builtin_setting_fn(name) || query_settings.has(name))
+            return;
+
+        if (throw_on_unknown)
             throw Exception(
-                ErrorCodes::UNKNOWN_SETTING, "Unknown setting '{}': for storage {}", name, args.engine_name);
+                ErrorCodes::UNKNOWN_SETTING,
+                "Unknown setting '{}': for storage {}. Set `throw_on_unknown_storage_setting = 0` to ignore it",
+                name, args.engine_name);
+
+        LOG_WARNING(
+            getLogger("StorageFactory"),
+            "Ignoring unknown setting '{}' for storage {} of table {}, because `throw_on_unknown_storage_setting` is disabled",
+            name, args.engine_name, args.table_id.getNameForLogs());
     };
 
     for (const auto & change : args.storage_def->settings->changes)
@@ -358,7 +371,7 @@ AccessRightsElements StorageFactory::getExportAccess(const ASTCreateQuery & crea
             return;
         auto it = storages.find(storage.engine->name);
         if (it != storages.end() && it->second.features.get_export_access_fn)
-            res.append_range(it->second.features.get_export_access_fn(storage.settings->changes));
+            res.append_range(it->second.features.get_export_access_fn(storage.settings->changes, /* own_engine */ true));
     };
 
     if (create.storage)
@@ -371,13 +384,24 @@ AccessRightsElements StorageFactory::getExportAccess(const ASTCreateQuery & crea
     return res;
 }
 
+AccessRightsElements StorageFactory::getExportAccess(const SettingsChanges & changes, const String & engine) const
+{
+    AccessRightsElements res;
+    for (const auto & [name, creator] : storages)
+    {
+        if (creator.features.get_export_access_fn)
+            res.append_range(creator.features.get_export_access_fn(changes, name == engine));
+    }
+    return res;
+}
+
 AccessRightsElements StorageFactory::getExportAccessOfAnyEngine(const SettingsChanges & changes) const
 {
     AccessRightsElements res;
     for (const auto & [_, creator] : storages)
     {
         if (creator.features.get_export_access_fn)
-            res.append_range(creator.features.get_export_access_fn(changes));
+            res.append_range(creator.features.get_export_access_fn(changes, /* own_engine */ true));
     }
     return res;
 }
