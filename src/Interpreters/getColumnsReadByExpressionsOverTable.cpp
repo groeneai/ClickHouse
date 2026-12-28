@@ -152,11 +152,9 @@ CollectedNames collectNames(const ASTs & expressions, const StorageID & table_id
 
 /// With the table: the columns `requiredColumns` reports, and besides them the names that it leaves
 /// out but the statement may read anyway.
-Names filterColumnNamesWithMetadata(const CollectedNames & collected, const StorageID & table_id, const IStorage & storage)
+Names filterColumnNamesWithMetadata(
+    const CollectedNames & collected, const StorageID & table_id, const IStorage & storage, const StorageMetadataPtr & metadata)
 {
-    /// An `ALTER` checks access before changing the table. Do not cache the old snapshot
-    /// for the same query to reuse when rebuilding serialization hints after the change.
-    const auto metadata = storage.getInMemoryMetadataPtr(/*bypass_metadata_cache=*/ true);
     const auto is_column = [&](const String & name)
     {
         return metadata->getColumns().hasColumnOrSubcolumn(GetColumnsOptions::All, name) || storage.isVirtualColumn(name, metadata);
@@ -256,12 +254,16 @@ Names getColumnsReadByExpressionsOverTable(
     const ASTs & expressions,
     const StorageID & table_id,
     const StoragePtr & storage,
-    const ContextPtr & /* context */,
+    const ContextPtr & context,
     const NameSet & columns_to_skip)
 {
     const CollectedNames collected = collectNames(expressions, table_id);
-    Names names = storage
-        ? filterColumnNamesWithMetadata(collected, table_id, *storage)
+
+    /// An `ALTER` checks access before changing the table. Do not cache the old snapshot
+    /// for the same query to reuse when rebuilding serialization hints after the change.
+    const auto metadata = storage ? storage->getInMemoryMetadataPtr(/*bypass_metadata_cache=*/ true) : nullptr;
+    Names names = metadata
+        ? filterColumnNamesWithMetadata(collected, table_id, *storage, metadata)
         : filterColumnNamesWithoutMetadata(collected, table_id);
 
     std::erase_if(names, [&](const String & name) { return isColumnOrSubcolumnOf(name, columns_to_skip); });
@@ -270,7 +272,9 @@ Names getColumnsReadByExpressionsOverTable(
     std::ranges::sort(names);
     names.erase(std::unique(names.begin(), names.end()), names.end());
 
-    /// A subcolumn is checked by its own name, like `SELECT` does.
+    /// Like in `SELECT`, a subcolumn is checked by its own name, and a revoke on its column or on a `Nested` name applies to it.
+    if (metadata)
+        names = metadata->getColumns().getColumnNamesForSelectAccessCheck(names, context, table_id);
     return names;
 }
 
