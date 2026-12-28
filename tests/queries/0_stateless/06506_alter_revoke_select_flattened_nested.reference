@@ -1,0 +1,14 @@
+-- REVOKE SELECT(n, tup)
+denied  ALTER TABLE t ADD COLUMN c Array(String) ALIAS n.a
+denied  ALTER TABLE t ADD COLUMN e String ALIAS tup.a
+denied  ALTER TABLE t MODIFY COLUMN v UInt64 DEFAULT length(n.a)
+denied  ALTER TABLE t UPDATE v = length(n.a) WHERE 1
+denied  ALTER TABLE t MODIFY TTL d + toIntervalDay(length(n.a))
+denied  ALTER TABLE t DELETE WHERE has(n.a, 'x')
+-- no revoke
+ok      ALTER TABLE t ADD COLUMN c Array(String) ALIAS n.a
+ok      ALTER TABLE t ADD COLUMN e String ALIAS tup.a
+ok      ALTER TABLE t MODIFY COLUMN v UInt64 DEFAULT length(n.a)
+ok      ALTER TABLE t UPDATE v = length(n.a) WHERE 1
+ok      ALTER TABLE t MODIFY TTL d + toIntervalDay(length(n.a))
+ok      ALTER TABLE t DELETE WHERE has(n.a, 'x')
