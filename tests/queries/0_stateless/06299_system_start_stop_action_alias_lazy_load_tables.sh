@@ -7,10 +7,9 @@ CUR_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 . "$CUR_DIR"/../shell_config.sh
 
 # An `Alias` table forwards the action lock of `SYSTEM STOP <action>` to its target, so the action requires the privilege
-# on the target too. In a database with `lazy_load_tables = 1`, a table that is not loaded yet is a `StorageTableProxy`,
-# also when it is an `Alias`, directly or as the next table of a chain of aliases. A user with `SYSTEM MERGES` on the aliases
-# only must not stop the merges of the target through such an alias either, nor start the merges that were stopped through
-# a chain whose next table is not loaded any more.
+# on the target too. A database with `lazy_load_tables = 1` does not defer an `Alias`, which would hide its type, also when
+# it is the next table of a chain of aliases. A user with `SYSTEM MERGES` on the aliases only must not stop the merges of
+# the target through such an alias, nor start the merges that were stopped through a chain whose next table was attached again.
 # The user has privileges only on the objects of this test, so its server-wide `SYSTEM STOP MERGES` does not affect other tests.
 
 user="user_06299_${CLICKHOUSE_DATABASE}"
@@ -27,7 +26,7 @@ ${CLICKHOUSE_CLIENT} --query "CREATE USER ${user} IDENTIFIED WITH no_password"
 ${CLICKHOUSE_CLIENT} --query "GRANT SYSTEM MERGES ON ${lazy_db}.alias_06299 TO ${user}"
 ${CLICKHOUSE_CLIENT} --query "GRANT SYSTEM MERGES ON ${CLICKHOUSE_DATABASE}.chained_alias_06299 TO ${user}"
 
-# Re-attaches the database, so that the alias in it is not loaded, and prints its engine, which shows that.
+# Re-attaches the database and prints the engine of the alias in it, which shows that the alias is not deferred.
 function reattach()
 {
     ${CLICKHOUSE_CLIENT} --query "DETACH DATABASE ${lazy_db}"
@@ -53,7 +52,7 @@ function check()
     ${CLICKHOUSE_CLIENT} --query "SYSTEM START MERGES chained_alias_06299"
 }
 
-echo "-- the privilege on the aliases only, the alias in the database with lazy_load_tables is not loaded"
+echo "-- the privilege on the aliases only, the database with lazy_load_tables is attached again"
 reattach
 check "SYSTEM STOP MERGES ${lazy_db}.alias_06299"
 reattach
@@ -61,7 +60,7 @@ check "SYSTEM STOP MERGES ${CLICKHOUSE_DATABASE}.chained_alias_06299"
 reattach
 check "SYSTEM STOP MERGES"
 
-echo "-- the merges are stopped through the chain of aliases, then the next table of the chain is not loaded"
+echo "-- the merges are stopped through the chain of aliases, then the next table of the chain is attached again"
 ${CLICKHOUSE_CLIENT} --query "SYSTEM STOP MERGES chained_alias_06299"
 reattach
 check "SYSTEM START MERGES ${CLICKHOUSE_DATABASE}.chained_alias_06299"

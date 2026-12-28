@@ -1,13 +1,13 @@
--- the privilege on the aliases only, the alias in the database with lazy_load_tables is not loaded
-TableProxy
+-- the privilege on the aliases only, the database with lazy_load_tables is attached again
+Alias
 Code: 497, merges of the target: run
-TableProxy
+Alias
 Code: 497, merges of the target: run
-TableProxy
+Alias
 ok, merges of the target: run
--- the merges are stopped through the chain of aliases, then the next table of the chain is not loaded
-TableProxy
+-- the merges are stopped through the chain of aliases, then the next table of the chain is attached again
+Alias
 Code: 497, merges of the target: stopped
 -- the privilege on the target too
-TableProxy
+Alias
 ok, merges of the target: stopped
