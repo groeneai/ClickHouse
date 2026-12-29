@@ -252,7 +252,7 @@ Names getColumnsReadByExpressionsOverTable(
     const ASTs & expressions,
     const StorageID & table_id,
     const StorageMetadataHandle & metadata,
-    const ContextPtr & /* context */,
+    const ContextPtr & context,
     const NameSet & columns_to_skip)
 {
     const CollectedNames collected = collectNames(expressions, table_id);
@@ -266,7 +266,9 @@ Names getColumnsReadByExpressionsOverTable(
     std::ranges::sort(names);
     names.erase(std::unique(names.begin(), names.end()), names.end());
 
-    /// A subcolumn is checked by its own name, like `SELECT` does.
+    /// Like in `SELECT`, a subcolumn is checked by its own name, and a revoke on its column or on a `Nested` name applies to it.
+    if (metadata)
+        names = metadata->getColumns().getColumnNamesForSelectAccessCheck(names, context, table_id);
     return names;
 }
 

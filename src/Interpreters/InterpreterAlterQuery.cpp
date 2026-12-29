@@ -257,17 +257,14 @@ void addRequiredSelectForSamplingKey(
         return;
     }
 
+    /// A subcolumn is checked as its column: a grant on the column does not cover the name of the subcolumn.
+    for (auto & name : columns)
+        name = metadata->getColumns().tryGetColumnOrSubcolumn(GetColumnsOptions::AllPhysical, name)->getNameInStorage();
+
     std::ranges::sort(columns);
-    /// A subcolumn is checked as its column.
-    Names columns_in_storage;
-    NameSet seen;
-    for (const auto & name : columns)
-    {
-        auto name_in_storage = metadata->getColumns().tryGetColumnOrSubcolumn(GetColumnsOptions::AllPhysical, name)->getNameInStorage();
-        if (seen.insert(name_in_storage).second)
-            columns_in_storage.push_back(std::move(name_in_storage));
-    }
-    required_access.emplace_back(AccessType::SELECT, database, table, columns_in_storage);
+    required_access.emplace_back(
+        AccessType::SELECT, database, table,
+        metadata->getColumns().getColumnNamesForSelectAccessCheck(columns, context, StorageID(database, table)));
 }
 
 using CommandSegment = std::variant<AlterCommands, MutationCommands, PartitionCommands, ExecuteCommands>;
