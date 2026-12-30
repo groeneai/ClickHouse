@@ -234,7 +234,10 @@ void addRequiredSelectForSamplingKey(
 
     StorageMetadataPtr metadata;
     if (storage)
-        metadata = storage->getInMemoryMetadataPtr();
+    {
+        /// Bypass the per-query cache: the rest of the ALTER must not get the metadata from before it.
+        metadata = storage->getInMemoryMetadataPtr(/*bypass_metadata_cache=*/ true);
+    }
 
     Names columns(names.begin(), names.end());
     const bool bound = metadata && std::ranges::all_of(columns, [&](const String & name)
