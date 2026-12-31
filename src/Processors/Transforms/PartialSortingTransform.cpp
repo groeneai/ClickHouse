@@ -12,18 +12,20 @@ namespace DB
 namespace
 {
 
-ColumnRawPtrs extractRawColumns(const Block & block, const SortDescriptionWithPositions & description)
+/// A sort key can be constant in one chunk and full in another, and `ColumnConst` can be compared only with `ColumnConst`.
+/// `ColumnConst::compareColumn` also ignores `row_indexes`, which a comparison by several keys needs.
+Columns extractRawColumns(const Block & block, const SortDescriptionWithPositions & description)
 {
     size_t size = description.size();
-    ColumnRawPtrs result(size);
+    Columns result(size);
 
     for (size_t i = 0; i < size; ++i)
-        result[i] = block.safeGetByPosition(description[i].column_number).column.get();
+        result[i] = block.safeGetByPosition(description[i].column_number).column->convertToFullColumnIfConst();
 
     return result;
 }
 
-size_t getFilterMask(const ColumnRawPtrs & raw_block_columns, const Columns & threshold_columns,
+size_t getFilterMask(const Columns & raw_block_columns, const Columns & threshold_columns,
                      const SortDescription & description, size_t num_rows, IColumn::Filter & filter,
                      PaddedPODArray<UInt64> & rows_to_compare, PaddedPODArray<Int8> & compare_results)
 {
@@ -64,7 +66,7 @@ size_t getFilterMask(const ColumnRawPtrs & raw_block_columns, const Columns & th
     return result_size_hint;
 }
 
-bool compareWithThreshold(const ColumnRawPtrs & raw_block_columns, size_t min_block_index, const Columns & threshold_columns, const SortDescription & sort_description)
+bool compareWithThreshold(const Columns & raw_block_columns, size_t min_block_index, const Columns & threshold_columns, const SortDescription & sort_description)
 {
     assert(raw_block_columns.size() == threshold_columns.size());
     assert(raw_block_columns.size() == sort_description.size());

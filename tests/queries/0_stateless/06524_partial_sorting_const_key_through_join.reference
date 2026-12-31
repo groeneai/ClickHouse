@@ -1,0 +1,8 @@
+full threshold, const chunk
+2000	0	199900	a
+const threshold, full chunk
+2000	800000	999900	a
+the same with Float64
+2000	800000	999900	5
+const second key, ties in the first
+2000	1000	1	a
