@@ -108,10 +108,10 @@ arrow::Result<std::shared_ptr<arrow::Buffer>> RandomAccessFileFromSeekableReadBu
     return buffer;
 }
 
-arrow::Future<std::shared_ptr<arrow::Buffer>> RandomAccessFileFromSeekableReadBuffer::ReadAsync(const arrow::io::IOContext &, int64_t position, int64_t nbytes)
+arrow::Future<std::shared_ptr<arrow::Buffer>> RandomAccessFileFromSeekableReadBuffer::ReadAsync(const arrow::io::IOContext &, int64_t position, int64_t nbytes, bool allow_short_read)
 {
     /// Just a stub to to avoid using internal arrow thread pool
-    return arrow::Future<std::shared_ptr<arrow::Buffer>>::MakeFinished(ReadAt(position, nbytes));
+    return arrow::Future<std::shared_ptr<arrow::Buffer>>::MakeFinished(ReadAt(position, nbytes, allow_short_read));
 }
 
 arrow::Status RandomAccessFileFromSeekableReadBuffer::Seek(int64_t position)
@@ -218,15 +218,17 @@ arrow::Result<std::shared_ptr<arrow::Buffer>> RandomAccessFileFromRandomAccessRe
     return buffer;
 }
 
-arrow::Future<std::shared_ptr<arrow::Buffer>> RandomAccessFileFromRandomAccessReadBuffer::ReadAsync(const arrow::io::IOContext&, int64_t position, int64_t nbytes)
+arrow::Future<std::shared_ptr<arrow::Buffer>> RandomAccessFileFromRandomAccessReadBuffer::ReadAsync(const arrow::io::IOContext&, int64_t position, int64_t nbytes, bool allow_short_read)
 {
     auto future = arrow::Future<std::shared_ptr<arrow::Buffer>>::Make();
     if (io_pool)
     {
-        async_runner([this, future, position, nbytes]() mutable { asyncThreadFunction(future, position, nbytes); }, {});
+        async_runner(
+            [this, future, position, nbytes, allow_short_read]() mutable { asyncThreadFunction(future, position, nbytes, allow_short_read); },
+            {});
         return future.Then([=]() { return future.result(); });
     }
-    asyncThreadFunction(future, position, nbytes);
+    asyncThreadFunction(future, position, nbytes, allow_short_read);
     return future;
 }
 
@@ -238,9 +240,9 @@ arrow::Status RandomAccessFileFromRandomAccessReadBuffer::Close()
 }
 
 void RandomAccessFileFromRandomAccessReadBuffer::asyncThreadFunction(
-    arrow::Future<std::shared_ptr<arrow::Buffer>> future, int64_t position, int64_t nbytes)
+    arrow::Future<std::shared_ptr<arrow::Buffer>> future, int64_t position, int64_t nbytes, bool allow_short_read)
 {
-    auto buffer = ReadAt(position, nbytes);
+    auto buffer = arrow::io::RandomAccessFile::ReadAt(position, nbytes, allow_short_read);
     future.MarkFinished(buffer);
 }
 

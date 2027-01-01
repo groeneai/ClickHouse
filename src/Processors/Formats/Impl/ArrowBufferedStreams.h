@@ -66,7 +66,8 @@ public:
     /// Override async reading to avoid using internal arrow thread pool.
     /// In our code we don't use async reading, so implementation is sync,
     /// we just call ReadAt and return future with ready value.
-    arrow::Future<std::shared_ptr<arrow::Buffer>> ReadAsync(const arrow::io::IOContext&, int64_t position, int64_t nbytes) override;
+    arrow::Future<std::shared_ptr<arrow::Buffer>> ReadAsync(
+        const arrow::io::IOContext&, int64_t position, int64_t nbytes, bool allow_short_read) override;
 
     arrow::Status Seek(int64_t position) override;
 
@@ -89,8 +90,9 @@ public:
     arrow::Result<int64_t> GetSize() override;
     arrow::Result<int64_t> ReadAt(int64_t position, int64_t nbytes, void* out) override;
     arrow::Result<std::shared_ptr<arrow::Buffer>> ReadAt(int64_t position, int64_t nbytes) override;
+    /// Arrow's default implementation reads in Arrow's global thread pool, and nobody waits for that before `in` is destroyed.
     arrow::Future<std::shared_ptr<arrow::Buffer>> ReadAsync(
-        const arrow::io::IOContext&, int64_t position, int64_t nbytes) override;
+        const arrow::io::IOContext&, int64_t position, int64_t nbytes, bool allow_short_read) override;
 
     // These are not thread safe, and arrow shouldn't call them. Return NotImplemented error.
     arrow::Status Seek(int64_t) override;
@@ -102,7 +104,8 @@ public:
     bool closed() const override { return !is_open; }
 
 private:
-    void asyncThreadFunction(arrow::Future<std::shared_ptr<arrow::Buffer>> future, int64_t position, int64_t nbytes);
+    void asyncThreadFunction(
+        arrow::Future<std::shared_ptr<arrow::Buffer>> future, int64_t position, int64_t nbytes, bool allow_short_read);
 
     SeekableReadBuffer & in;
     size_t file_size;
