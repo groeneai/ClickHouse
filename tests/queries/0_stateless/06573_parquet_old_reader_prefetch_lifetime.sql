@@ -12,20 +12,26 @@ SETTINGS engine_file_truncate_on_insert = 1, max_threads = 1, max_insert_threads
 
 SELECT num_row_groups FROM file(currentDatabase() || '_prefetch_lifetime.parquet', ParquetMetadata);
 
+-- `pread` and `read` use different adapters between Arrow and the `ReadBuffer`.
 SELECT count(), sum(length(s)) FROM file(currentDatabase() || '_prefetch_lifetime.parquet', Parquet, 'n UInt64, s String')
 SETTINGS input_format_parquet_use_native_reader_v3 = 0, max_parsing_threads = 1, max_download_threads = 4,
     input_format_parquet_enable_row_group_prefetch = 1, storage_file_read_method = 'pread', use_cache_for_count_from_files = 0,
-    log_comment = '06573_old_reader_prefetch';
+    log_comment = '06573_old_reader_pread';
+
+SELECT count(), sum(length(s)) FROM file(currentDatabase() || '_prefetch_lifetime.parquet', Parquet, 'n UInt64, s String')
+SETTINGS input_format_parquet_use_native_reader_v3 = 0, max_parsing_threads = 1, max_download_threads = 4,
+    input_format_parquet_enable_row_group_prefetch = 1, storage_file_read_method = 'read', use_cache_for_count_from_files = 0,
+    log_comment = '06573_old_reader_read';
 
 SYSTEM FLUSH LOGS query_log;
 
 -- A read in a thread pool outside of the query is not counted for the query.
-SELECT ProfileEvents['ReadBufferFromFileDescriptorReadBytes'] >= 15000000
+SELECT log_comment, max(ProfileEvents['ReadBufferFromFileDescriptorReadBytes']) >= 15000000
 FROM system.query_log
 WHERE event_date >= yesterday() AND current_database = currentDatabase()
-    AND type = 'QueryFinish' AND log_comment = '06573_old_reader_prefetch'
-ORDER BY event_time_microseconds DESC
-LIMIT 1;
+    AND type = 'QueryFinish' AND log_comment IN ('06573_old_reader_pread', '06573_old_reader_read')
+GROUP BY log_comment
+ORDER BY log_comment;
 
 INSERT INTO FUNCTION s3(s3_conn, filename = currentDatabase() || '_prefetch_lifetime.parquet', format = Parquet, structure = 'n UInt64, s String')
 SELECT number AS n, randomPrintableASCII(1000) AS s FROM numbers(20000)
