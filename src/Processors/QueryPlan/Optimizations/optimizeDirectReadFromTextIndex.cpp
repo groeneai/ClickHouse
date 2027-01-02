@@ -267,7 +267,7 @@ void collectTextIndexInjectInfos(const ReadFromMergeTree * read_from_merge_tree_
 
     const auto & data = read_from_merge_tree_step->getMergeTreeData();
     auto context = read_from_merge_tree_step->getContext();
-    const auto & merge_tree_settings = *data.getSettings();
+    const auto merge_tree_settings = data.getSettings();
 
     for (const auto & index_description : all_indexes)
     {
@@ -279,7 +279,7 @@ void collectTextIndexInjectInfos(const ReadFromMergeTree * read_from_merge_tree_
         if (text_index_infos.contains(index_description.name))
             continue;
 
-        auto index_helper = MergeTreeIndexFactory::instance().get(metadata_snapshot, index_description, merge_tree_settings);
+        auto index_helper = MergeTreeIndexFactory::instance().get(metadata_snapshot, index_description, *merge_tree_settings);
         if (!index_helper->isTextIndex())
             continue;
 
