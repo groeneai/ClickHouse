@@ -14,7 +14,7 @@ namespace DB
 
 namespace ErrorCodes
 {
-extern const int LOGICAL_ERROR;
+extern const int CORRUPTED_DATA;
 }
 
 SerializationNullableWithParentNullMap::SerializationNullableWithParentNullMap(
@@ -122,7 +122,7 @@ void SerializationNullableWithParentNullMap::deserializeBinaryBulkWithMultipleSt
 
     if (parent_num_read_rows != new_rows)
         throw Exception(
-            ErrorCodes::LOGICAL_ERROR,
+            ErrorCodes::CORRUPTED_DATA,
             "Number of rows read from the parent null map of `Nullable(Tuple(...))` differs from the number of rows "
             "read for its subcolumn (parent null map rows = {}, subcolumn rows = {})",
             parent_num_read_rows,
