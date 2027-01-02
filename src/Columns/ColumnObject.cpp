@@ -15,6 +15,7 @@ namespace DB
 namespace ErrorCodes
 {
     extern const int ATTEMPT_TO_READ_AFTER_EOF;
+    extern const int CORRUPTED_DATA;
     extern const int INCORRECT_DATA;
     extern const int NOT_IMPLEMENTED;
     extern const int LOGICAL_ERROR;
@@ -2419,10 +2420,18 @@ void ColumnObject::repairDuplicatesInDynamicPathsAndSharedData(size_t offset)
                     new_it->second->reserve(size);
                 }
 
+                /// A dynamic path has exactly one value per row.
+                if (new_it->second->size() != i)
+                    throw Exception(
+                        ErrorCodes::CORRUPTED_DATA,
+                        "Path {} is present more than once in shared data at the row {}",
+                        path,
+                        i);
+
                 deserializeValueFromSharedData(shared_data_values, j, *new_it->second);
             }
             /// Situation when both values in dynamic path and shared data are non-NULL should not be possible
-            /// and we cannot repair it anyhow. Throw logical error exception in this case.
+            /// and we cannot repair it anyhow. Throw an exception in this case.
             else
             {
                 auto value = shared_data_values->getDataAt(j);
@@ -2432,7 +2441,7 @@ void ColumnObject::repairDuplicatesInDynamicPathsAndSharedData(size_t offset)
                 {
                     auto type_from_dynamic_path = dynamic_paths_ptrs.find(path)->second->getTypeAt(i);
                     throw Exception(
-                        ErrorCodes::LOGICAL_ERROR,
+                        ErrorCodes::CORRUPTED_DATA,
                         "Path {} is present both in dynamic paths and shared data and has two non-null values at the row {}."
                         "Value type in dynamic paths: {}. Value type in shared data: {}",
                         path,

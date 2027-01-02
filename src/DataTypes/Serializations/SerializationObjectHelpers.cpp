@@ -12,6 +12,7 @@ namespace DB
 
 namespace ErrorCodes
 {
+    extern const int CORRUPTED_DATA;
     extern const int LOGICAL_ERROR;
 }
 
@@ -159,7 +160,7 @@ void collectSharedDataFromBuckets(const std::vector<ColumnPtr> & shared_data_buc
     {
         if (shared_data_buckets[bucket]->size() != num_rows)
             throw Exception(
-                ErrorCodes::LOGICAL_ERROR,
+                ErrorCodes::CORRUPTED_DATA,
                 "Bucket {} of Object shared data has {} rows, but bucket 0 has {} rows",
                 bucket,
                 shared_data_buckets[bucket]->size(),
@@ -246,7 +247,7 @@ void deserializeIndexesAndCollectPathsImpl(ColumnString & paths_column, ReadBuff
         readBinaryLittleEndian(index, istr);
 
         if (index >= paths.size())
-            throw Exception(ErrorCodes::LOGICAL_ERROR, "Object path index is out of range: {} >= {}", static_cast<UInt64>(index), paths.size());
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "Object path index is out of range: {} >= {}", static_cast<UInt64>(index), paths.size());
 
         const String & path = paths[index];
         offset += path.size();

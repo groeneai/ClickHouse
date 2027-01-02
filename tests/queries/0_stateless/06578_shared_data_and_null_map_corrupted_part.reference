@@ -1,0 +1,9 @@
+CORRUPTED_DATA: Bucket 1 of Object shared data has 1 rows, but bucket 0 has 3 rows
+CORRUPTED_DATA: Bucket 1 of Object shared data has 1 rows, but bucket 0 has 3 rows
+CORRUPTED_DATA: Granule 0 of bucket 1 of Object shared data has 1 rows at offset 0, but the same granule of bucket 0 has 3 rows at offset 0
+CORRUPTED_DATA: Object path index is out of range: 1 >= 1
+CORRUPTED_DATA: Unexpected number of values in Object shared data: 3. Expected 9
+CORRUPTED_DATA: Expected reading a single granule with 4 rows, requested 3 rows in Compact part in bucket 0
+CORRUPTED_DATA: Expected reading a single granule with 4 rows, requested 3 rows in Compact part
+CORRUPTED_DATA: Path path_a is present more than once in shared data at the row 1
+CORRUPTED_DATA: Path path_a is present both in dynamic paths and shared data and has two non-null values at the row 1.Value type in dynamic paths: Int64. Value type in shared data: Int64
