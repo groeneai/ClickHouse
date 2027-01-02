@@ -21,6 +21,7 @@ namespace DB
 namespace ErrorCodes
 {
     extern const int CANNOT_READ_ALL_DATA;
+    extern const int CORRUPTED_DATA;
     extern const int LOGICAL_ERROR;
     extern const int INCORRECT_DATA;
     extern const int NOT_IMPLEMENTED;
@@ -639,7 +640,7 @@ void SerializationObjectSharedData::checkGranulesMatchFirstBucket(
 {
     if (granules.size() != first_bucket_granules.size())
         throw Exception(
-            ErrorCodes::LOGICAL_ERROR,
+            ErrorCodes::CORRUPTED_DATA,
             "Bucket {} of Object shared data has {} granules, but bucket 0 has {} granules",
             bucket,
             granules.size(),
@@ -649,7 +650,7 @@ void SerializationObjectSharedData::checkGranulesMatchFirstBucket(
     {
         if (granules[granule].limit != first_bucket_granules[granule].limit || granules[granule].offset != first_bucket_granules[granule].offset)
             throw Exception(
-                ErrorCodes::LOGICAL_ERROR,
+                ErrorCodes::CORRUPTED_DATA,
                 "Granule {} of bucket {} of Object shared data has {} rows at offset {}, but the same granule of bucket 0 has {} rows at offset {}",
                 granule,
                 bucket,
@@ -730,7 +731,7 @@ std::shared_ptr<SerializationObjectSharedData::StructureGranules> SerializationO
         settings.path.pop_back();
 
         if (structure_granule.num_rows != limit)
-            throw Exception(ErrorCodes::LOGICAL_ERROR, "Expected reading a single granule with {} rows, requested {} rows in Compact part", structure_granule.num_rows, limit);
+            throw Exception(ErrorCodes::CORRUPTED_DATA, "Expected reading a single granule with {} rows, requested {} rows in Compact part", structure_granule.num_rows, limit);
 
         structure_granule.offset = 0;
         structure_granule.limit = limit;
@@ -1041,7 +1042,7 @@ std::shared_ptr<SerializationObjectSharedData::PathsDataGranules> SerializationO
 
                     auto it = path_info.substream_to_mark.find(stream_name);
                     if (it == path_info.substream_to_mark.end())
-                        throw Exception(ErrorCodes::LOGICAL_ERROR, "Substream {} for path {} is requested but not found in substreams list", stream_name, requested_path);
+                        throw Exception(ErrorCodes::CORRUPTED_DATA, "Substream {} for path {} is requested but not found in substreams list", stream_name, requested_path);
 
                     /// Seek to the requested substream in the data stream.
                     settings.seek_stream_to_mark_callback(settings.path, it->second);
@@ -1083,7 +1084,7 @@ std::shared_ptr<SerializationObjectSharedData::PathsDataGranules> SerializationO
                     /// would be read out of bounds.
                     if (subcolumn->size() != structure_granule.num_rows)
                         throw Exception(
-                            ErrorCodes::LOGICAL_ERROR,
+                            ErrorCodes::CORRUPTED_DATA,
                             "Unexpected size of subcolumn {} of path {} in Object shared data: {}. Expected size {}",
                             subcolumns_infos[pos].name,
                             requested_path,
@@ -1104,7 +1105,7 @@ std::shared_ptr<SerializationObjectSharedData::PathsDataGranules> SerializationO
                 dynamic_serialization->deserializeBinaryBulkWithMultipleStreams(*dynamic_column, structure_granule.num_rows, deserialization_settings, path_state, nullptr);
                 if (dynamic_column->size() != structure_granule.num_rows)
                     throw Exception(
-                        ErrorCodes::LOGICAL_ERROR,
+                        ErrorCodes::CORRUPTED_DATA,
                         "Unexpected size of path {} in Object shared data: {}. Expected size {}",
                         requested_path,
                         dynamic_column->size(),
@@ -1195,7 +1196,7 @@ void SerializationObjectSharedData::deserializeBinaryBulkWithMultipleStreams(
                 deserializeStructureGranulePrefix(*structure_prefix_stream, structure_granule, *structure_state);
 
                 if (structure_granule.num_rows != limit)
-                    throw Exception(ErrorCodes::LOGICAL_ERROR, "Expected reading a single granule with {} rows, requested {} rows in Compact part in bucket {}", structure_granule.num_rows, limit, bucket);
+                    throw Exception(ErrorCodes::CORRUPTED_DATA, "Expected reading a single granule with {} rows, requested {} rows in Compact part in bucket {}", structure_granule.num_rows, limit, bucket);
 
                 paths.insert(paths.end(), structure_granule.all_paths.begin(), structure_granule.all_paths.end());
                 settings.path.pop_back();
@@ -1323,7 +1324,7 @@ void SerializationObjectSharedData::deserializeBinaryBulkWithMultipleStreams(
             /// The number of values comes from the offsets, so a shorter column would be read out of bounds.
             if (values_column.size() != values_size_before + nested_limit)
                 throw Exception(
-                    ErrorCodes::LOGICAL_ERROR,
+                    ErrorCodes::CORRUPTED_DATA,
                     "Unexpected number of values in Object shared data: {}. Expected {}",
                     values_column.size() - values_size_before,
                     nested_limit);
@@ -1441,7 +1442,7 @@ void SerializationObjectSharedData::deserializeBinaryBulkWithMultipleStreams(
             /// The number of values comes from the offsets, so a shorter column would be read out of bounds.
             if (values_column.size() != values_size_before + nested_limit)
                 throw Exception(
-                    ErrorCodes::LOGICAL_ERROR,
+                    ErrorCodes::CORRUPTED_DATA,
                     "Unexpected number of values in Object shared data: {}. Expected {}",
                     values_column.size() - values_size_before,
                     nested_limit);
