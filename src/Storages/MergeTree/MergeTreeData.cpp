@@ -1614,12 +1614,13 @@ void MergeTreeData::checkProperties(
     /// to the default). `getDefaultSettings()` is virtual, so it must NOT be called here: this
     /// runs from `setProperties` during the base `MergeTreeData` constructor, before the derived
     /// vtable exists.
-    const MergeTreeSettings & effective_settings = alter_effective_settings ? *alter_effective_settings : *getSettings();
+    const auto current_settings = getSettings();
+    const MergeTreeSettings & effective_settings = alter_effective_settings ? *alter_effective_settings : *current_settings;
     /// The settings the table has BEFORE this operation. On CREATE / ATTACH this equals
     /// `effective_settings` (no pending change). On the `checkAlterIsPossible` path it is the OLD
     /// (pre-`ALTER`) value, while `effective_settings` is the post-`ALTER` value; the difference
     /// lets us detect an `ALTER` that flips a gate from enabled to disabled.
-    const MergeTreeSettings & live_settings = *getSettings();
+    const MergeTreeSettings & live_settings = *current_settings;
 
     for (const auto & projection : new_metadata.projections)
     {
